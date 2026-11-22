@@ -2002,7 +2002,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
           await env.DB.prepare("DELETE FROM whatsapp_search_state WHERE phone_number = ?").bind(phone).run();
           const catNote = categoryLabel ? ` (${categoryLabel})` : "";
           const locDisp = cleanQuery || "All Locations";
-          replyText = `🏡 No active listings currently found${catNote} in *"${locDisp}"*.\n\n💡 *Suggestions:*\n• Try searching a wider area like *Harare*, *Bulawayo*, or *All Locations*.\n• Tap *Search Again* to pick another category or commercial subtype.\n• Tap *Create a Listing* below to post your property on BunkBy!`;
+          replyText = `🏡 No active listings are available${catNote} in *"${locDisp}"* right now.\n\nNew properties are added regularly, so please try again some other time.\n\n💡 *You can also:*\n• Search a nearby or wider area like *Harare*, *Bulawayo*, or *All Locations*.\n• Tap *Search Again* to pick another category or commercial subtype.\n• Tap *Create a Listing* below to post a property on BunkBy!`;
           actionTaken = "SEARCH_NO_RESULTS";
           buttonsToSend = [
             { id: "CMD_SEARCH", title: "🔍 Search Again" },
@@ -3668,7 +3668,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
                   { id: "CMD_LIST", title: "🏡 Add Listing" }
                 ];
               } else {
-                replyText = `🏡 No active listings found matching *"${cleanQuery || "your search"}"*.\n\n💡 *Suggestions:*\n• Try searching a major city or town (e.g. *Harare*, *Bulawayo*, *Victoria Falls*).\n• Tap *Search Again* to pick a category or commercial subtype.\n• Tap *Create a Listing* below to post a property on BunkBy!`;
+                replyText = `🏡 No active listings are available matching *"${cleanQuery || "your search"}"* right now.\n\nNew properties are added regularly, so please try again some other time.\n\n💡 *You can also:*\n• Try searching a major city or town (e.g. *Harare*, *Bulawayo*, *Victoria Falls*).\n• Tap *Search Again* to pick a category or commercial subtype.\n• Tap *Create a Listing* below to post a property on BunkBy!`;
                 actionTaken = "SEARCH_NO_RESULTS";
                 buttonsToSend = [
                   { id: "CMD_SEARCH", title: "🔍 Search Again" },

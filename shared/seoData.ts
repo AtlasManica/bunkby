@@ -265,6 +265,34 @@ export function getPublicListingImageUrl(listing: any, origin: string = SITE_URL
   return `${origin}/og-image.png`;
 }
 
+export function getAllPublicListingImageUrls(
+  listing: any,
+  origin: string = SITE_URL,
+  maxPhotos: number = 5
+): string[] {
+  const id = listing?.id;
+  const rawImages = Array.isArray(listing?.images)
+    ? listing.images
+    : listing?.image_url
+    ? [listing.image_url]
+    : [];
+  const resolved: string[] = [];
+  for (let i = 0; i < rawImages.length && resolved.length < maxPhotos; i++) {
+    const entry = String(rawImages[i] || "").trim();
+    if (!entry) continue;
+    if (entry.startsWith("http://") || entry.startsWith("https://")) {
+      if (!resolved.includes(entry)) resolved.push(entry);
+    } else if (entry.startsWith("data:") && id) {
+      const url =
+        i === 0
+          ? `${origin}/api/rooms/${encodeURIComponent(String(id))}/photo`
+          : `${origin}/api/rooms/${encodeURIComponent(String(id))}/photo?index=${i}`;
+      if (!resolved.includes(url)) resolved.push(url);
+    }
+  }
+  return resolved;
+}
+
 export function getListingCategoryKey(listing: any): MarketplaceCategoryKey {
   const rawCat = String(listing?.category || "").toLowerCase();
   const propType = String(listing?.propertyType || listing?.property_type || "");
@@ -320,7 +348,15 @@ function buildListingCardSsrHtml(listing: any): string {
   const href = `/listing/${encodeURIComponent(String(listing.id))}`;
   const loc = [listing.suburb, listing.city].filter(Boolean).join(", ");
   const catName = CATEGORY_DEFINITIONS[getListingCategoryKey(listing)].name;
+  const realPhotos = getAllPublicListingImageUrls(listing, SITE_URL, 1);
+  const photoUrl = realPhotos[0] || "";
+  const imgAlt = `${listing.title} – ${listing.propertyType} in ${loc || "Zimbabwe"} on BunkBy`;
   return `<article style="border:1px solid #e2e8f0;border-radius:12px;padding:16px;background:#fff;margin-bottom:12px;">
+    ${
+      photoUrl
+        ? `<a href="${escapeHtml(href)}" style="display:block;margin-bottom:10px;"><img src="${escapeHtml(photoUrl)}" alt="${escapeHtml(imgAlt)}" width="400" height="250" loading="eager" style="width:100%;max-width:400px;height:auto;border-radius:8px;object-fit:cover;" /></a>`
+        : ""
+    }
     <h3 style="margin:0 0 6px;font-size:17px;color:#052659;"><a href="${escapeHtml(href)}" style="color:#052659;text-decoration:none;">${escapeHtml(listing.title)}</a></h3>
     <p style="margin:0 0 6px;font-size:14px;color:#334155;"><strong>$${escapeHtml(String(listing.price))}${escapeHtml(formatPriceSuffix(listing.frequency))}</strong> &middot; ${escapeHtml(listing.propertyType)} (${escapeHtml(catName)})</p>
     <p style="margin:0 0 8px;font-size:13px;color:#475569;">Location: ${escapeHtml(loc)}${listing.landmark ? ` &middot; ${escapeHtml(listing.landmark)}` : ""}</p>
@@ -356,16 +392,44 @@ export const WHATSAPP_FAQ_ITEMS = [
 ];
 
 export function buildHomeSeo(activeListings: any[]): SeoPagePayload {
-  const title = "BunkBy – Zimbabwe Property Marketplace & Accommodation on WhatsApp";
+  const title = "BunkBy – Houses, Rooms, Cottages & Stays in Zimbabwe | Web & WhatsApp";
   const description =
-    "Find residential rentals, rooms, cottages, houses, student accommodation, guesthouses, lodges, and commercial properties across Zimbabwe on BunkBy or via WhatsApp (+263 78 978 3200) with zero agent fees.";
+    "Find residential rentals, houses, cottages, rooms, student accommodation, guesthouses, lodges, and commercial properties across Harare, Bulawayo, and Zimbabwe on BunkBy with zero agent fees.";
   const canonicalUrl = `${SITE_URL}/`;
-  const recent = activeListings.slice(0, 12);
+  const recent = (activeListings || [])
+    .map(normalizeListingRow)
+    .filter((l) => l && isListingAvailable(l))
+    .slice(0, 18);
+
+  const cityLookupMap = new Map(LOCATION_CITIES.map((c) => [c.slug, c]));
+  const featuredCityLinks = FEATURED_CITY_SLUGS.map((slug) => cityLookupMap.get(slug))
+    .filter((c): c is CityDefinition => Boolean(c))
+    .map(
+      (c) =>
+        `<a href="/locations/${escapeHtml(c.slug)}" style="margin-right:12px;color:#052659;">${escapeHtml(c.name)}</a>`
+    )
+    .join("");
+  const harareCity = cityLookupMap.get("harare");
+  const featuredSuburbLinks = harareCity
+    ? FEATURED_HARARE_SUBURB_SLUGS.map((sSlug) => harareCity.suburbs.find((s) => s.slug === sSlug))
+        .filter((s): s is SuburbDefinition => Boolean(s))
+        .map(
+          (s) =>
+            `<a href="/locations/harare/${escapeHtml(s.slug)}" style="margin-right:10px;color:#052659;">${escapeHtml(s.name)}</a>`
+        )
+        .join("")
+    : "";
+  const categoryLinks = Object.values(CATEGORY_DEFINITIONS)
+    .map(
+      (c) =>
+        `<a href="/categories/${escapeHtml(c.slug)}" style="margin-right:12px;color:#052659;">${escapeHtml(c.name)}</a>`
+    )
+    .join("");
 
   const ssrHtml = `<main style="font-family:sans-serif;max-width:960px;margin:24px auto;padding:20px;background:#fff;color:#1e293b;border-radius:12px;">
     <header style="margin-bottom:20px;border-bottom:1px solid #e2e8f0;padding-bottom:14px;">
       <p style="font-size:12px;text-transform:uppercase;color:#FF7A00;font-weight:bold;margin:0 0 6px;">${SITE_NAME} Zimbabwe &middot; Operated by ${OPERATOR_NAME}</p>
-      <h1 style="color:#052659;font-size:28px;margin:0 0 8px;">Find Stays, Commercial Spaces &amp; Rentals in Zimbabwe</h1>
+      <h1 style="color:#052659;font-size:28px;margin:0 0 8px;">Find Houses, Rooms, Cottages &amp; Stays in Zimbabwe</h1>
       <p style="font-size:15px;line-height:1.6;margin:0;">BunkBy is an agent-free property and accommodation marketplace across Zimbabwe for rooms, houses, cottages, flats, student accommodation, guesthouses, lodges, and commercial spaces, available on the web and on WhatsApp at <a href="${WHATSAPP_BASE_URL}">${WHATSAPP_NUMBER_DISPLAY}</a> (<a href="/whatsapp" style="color:#15803d;font-weight:bold;">WhatsApp Guide</a>).</p>
     </header>
     ${
@@ -375,12 +439,24 @@ export function buildHomeSeo(activeListings: any[]): SeoPagePayload {
             .join("")}</section>`
         : ""
     }
+    <section style="margin-top:20px;padding-top:14px;border-top:1px solid #e2e8f0;">
+      <h2 style="font-size:16px;color:#052659;margin:0 0 8px;">Browse by Property Category</h2>
+      <p style="font-size:13px;line-height:1.8;margin:0 0 12px;">${categoryLinks}</p>
+      <h2 style="font-size:16px;color:#052659;margin:0 0 8px;">Browse by Zimbabwe City &amp; Destination</h2>
+      <p style="font-size:13px;line-height:1.8;margin:0 0 12px;">${featuredCityLinks}</p>
+      ${
+        featuredSuburbLinks
+          ? `<h2 style="font-size:16px;color:#052659;margin:0 0 8px;">Popular Harare Suburbs</h2>
+      <p style="font-size:13px;line-height:1.8;margin:0;">${featuredSuburbLinks}</p>`
+          : ""
+      }
+    </section>
     <footer style="margin-top:24px;padding-top:14px;border-top:1px solid #e2e8f0;font-size:13px;color:#475569;">
       <a href="/privacy-policy">Privacy Policy</a> &middot; &copy; 2026 ${SITE_NAME}
     </footer>
   </main>`;
 
-  const jsonLd = {
+  const jsonLd: Record<string, any> = {
     "@context": "https://schema.org",
     "@graph": [
       {
@@ -420,6 +496,21 @@ export function buildHomeSeo(activeListings: any[]): SeoPagePayload {
         },
         inLanguage: "en-ZW",
       },
+      ...(recent.length > 0
+        ? [
+            {
+              "@type": "ItemList",
+              name: "Active Properties & Accommodation in Zimbabwe",
+              numberOfItems: recent.length,
+              itemListElement: recent.map((listing, index) => ({
+                "@type": "ListItem",
+                position: index + 1,
+                url: `${SITE_URL}/listing/${encodeURIComponent(String(listing.id))}`,
+                name: listing.title,
+              })),
+            },
+          ]
+        : []),
     ],
   };
 
@@ -432,7 +523,7 @@ export function buildHomeSeo(activeListings: any[]): SeoPagePayload {
     ogType: "website",
     ogTitle: title,
     ogDescription: description,
-    ogImage: `${SITE_URL}/og-image.png`,
+    ogImage: selectFeaturedOgImage(recent),
     jsonLd,
     ssrHtml,
   };
@@ -603,6 +694,7 @@ export function buildListingSeo(rawListing: any | null, idParam: string): SeoPag
   const catKey = getListingCategoryKey(listing);
   const catDef = CATEGORY_DEFINITIONS[catKey];
   const ogImage = getPublicListingImageUrl(listing, SITE_URL);
+  const allListingImages = getAllPublicListingImageUrls(listing, SITE_URL, 5);
 
   const title = `${listing.title} – ${listing.propertyType} in ${locationLabel} | BunkBy`;
   const amenitiesText =
@@ -616,6 +708,22 @@ export function buildListingSeo(rawListing: any | null, idParam: string): SeoPag
     {
       "@type": "ListItem",
       position: 2,
+      name: catDef.name,
+      item: `${SITE_URL}/categories/${catDef.slug}`,
+    },
+    ...(cityDef
+      ? [
+          {
+            "@type": "ListItem",
+            position: 3,
+            name: cityDef.name,
+            item: `${SITE_URL}/locations/${cityDef.slug}`,
+          },
+        ]
+      : []),
+    {
+      "@type": "ListItem",
+      position: cityDef ? 4 : 3,
       name: listing.title,
       item: canonicalUrl,
     },
@@ -628,7 +736,7 @@ export function buildListingSeo(rawListing: any | null, idParam: string): SeoPag
     url: canonicalUrl,
     name: listing.title,
     description,
-    image: ogImage,
+    image: allListingImages.length > 1 ? allListingImages : allListingImages[0] || ogImage,
     category: catDef.name,
     address: {
       "@type": "PostalAddress",
@@ -659,16 +767,31 @@ export function buildListingSeo(rawListing: any | null, idParam: string): SeoPag
     ],
   };
 
+  const photoHtmlBlock =
+    allListingImages.length > 0
+      ? `<figure style="margin:0 0 16px;display:flex;flex-wrap:wrap;gap:8px;">${allListingImages
+          .map(
+            (imgUrl, idx) =>
+              `<img src="${escapeHtml(imgUrl)}" alt="${escapeHtml(
+                `${listing.title} – ${listing.propertyType} in ${locationLabel || "Zimbabwe"} (Photo ${idx + 1})`
+              )}" width="480" height="300" loading="eager" style="max-width:480px;width:100%;height:auto;border-radius:10px;object-fit:cover;" />`
+          )
+          .join("")}</figure>`
+      : "";
+
   const ssrHtml = `<main style="font-family:sans-serif;max-width:900px;margin:24px auto;padding:24px;background:#fff;color:#1e293b;border-radius:12px;">
     <nav aria-label="Breadcrumb" style="font-size:13px;margin-bottom:14px;">
-      <a href="/">Home</a> &rsaquo; <span>${escapeHtml(catDef.name)}</span>${
-    cityDef ? ` &rsaquo; <span>${escapeHtml(cityDef.name)}</span>` : ""
+      <a href="/">Home</a> &rsaquo; <a href="/categories/${escapeHtml(catDef.slug)}">${escapeHtml(catDef.name)}</a>${
+    cityDef ? ` &rsaquo; <a href="/locations/${escapeHtml(cityDef.slug)}">${escapeHtml(cityDef.name)}</a>` : ""
   }${
-    cityDef && suburbDef ? ` &rsaquo; <span>${escapeHtml(suburbDef.name)}</span>` : ""
+    cityDef && suburbDef
+      ? ` &rsaquo; <a href="/locations/${escapeHtml(cityDef.slug)}/${escapeHtml(suburbDef.slug)}">${escapeHtml(suburbDef.name)}</a>`
+      : ""
   } &rsaquo; <span>${escapeHtml(listing.title)}</span>
     </nav>
     <article>
       <h1 style="color:#052659;font-size:28px;margin:0 0 8px;">${escapeHtml(listing.title)}</h1>
+      ${photoHtmlBlock}
       <p style="font-size:18px;font-weight:bold;color:#0f172a;margin:0 0 10px;">$${escapeHtml(
         String(listing.price)
       )}${escapeHtml(formatPriceSuffix(listing.frequency))}</p>
@@ -1332,44 +1455,202 @@ export function buildLocationSeo(
 
 export function buildSitemapXml(rawListings: any[], fallbackDate?: string): string {
   const today = fallbackDate || new Date().toISOString().slice(0, 10);
-  const urlEntries = new Map<string, { lastmod: string; changefreq: string; priority: string }>();
+  type SitemapImageEntry = {
+    loc: string;
+    title: string;
+    caption?: string;
+    geoLocation?: string;
+  };
+  type SitemapUrlMeta = {
+    lastmod: string;
+    changefreq: string;
+    priority: string;
+    images: SitemapImageEntry[];
+  };
+  const urlEntries = new Map<string, SitemapUrlMeta>();
 
-  const addUrl = (loc: string, lastmod: string, changefreq: string, priority: string) => {
-    if (!urlEntries.has(loc)) {
-      urlEntries.set(loc, { lastmod, changefreq, priority });
+  const addUrl = (
+    loc: string,
+    lastmod: string,
+    changefreq: string,
+    priority: string,
+    images: SitemapImageEntry[] = []
+  ) => {
+    const existing = urlEntries.get(loc);
+    if (!existing) {
+      urlEntries.set(loc, { lastmod, changefreq, priority, images });
+      return;
+    }
+    for (const img of images) {
+      if (existing.images.length >= 10) break;
+      if (!existing.images.some((x) => x.loc === img.loc)) {
+        existing.images.push(img);
+      }
     }
   };
 
-  // Core public landing & informational pages
-  addUrl(`${SITE_URL}/`, today, "daily", "1.0");
-  addUrl(`${SITE_URL}/whatsapp`, today, "weekly", "0.9");
-  addUrl(`${SITE_URL}/privacy-policy`, today, "monthly", "0.5");
-
-  // Active, non-expired listing detail pages
+  // Active, non-expired listings (used to enrich listing, category, city, and suburb image entries)
   const availableListings = rawListings
     .map(normalizeListingRow)
     .filter((l) => l && isListingAvailable(l));
 
+  const homeImages: SitemapImageEntry[] = [];
+  for (const l of availableListings.slice(0, 8)) {
+    const imgs = getAllPublicListingImageUrls(l, SITE_URL, 1);
+    if (imgs[0]) {
+      const geo = [l.suburb, l.city, "Zimbabwe"].filter(Boolean).join(", ");
+      homeImages.push({
+        loc: imgs[0],
+        title: `${l.title} (${l.propertyType})`,
+        caption: `${l.propertyType} in ${geo} for $${l.price}/${l.frequency || "Month"}`,
+        geoLocation: geo,
+      });
+    }
+  }
+
+  // 1. Core public landing & informational pages
+  addUrl(`${SITE_URL}/`, today, "daily", "1.0", homeImages);
+  addUrl(`${SITE_URL}/whatsapp`, today, "weekly", "0.9");
+  addUrl(`${SITE_URL}/privacy-policy`, today, "monthly", "0.5");
+
+  // 2. Category directory pages (/categories/residential, hospitality, commercial, student)
+  for (const catDef of Object.values(CATEGORY_DEFINITIONS)) {
+    const catImages: SitemapImageEntry[] = [];
+    for (const l of availableListings) {
+      if (getListingCategoryKey(l) !== catDef.key) continue;
+      const imgs = getAllPublicListingImageUrls(l, SITE_URL, 1);
+      if (imgs[0]) {
+        const geo = [l.suburb, l.city, "Zimbabwe"].filter(Boolean).join(", ");
+        catImages.push({
+          loc: imgs[0],
+          title: `${l.title} – ${catDef.name}`,
+          caption: `${l.propertyType} in ${geo}`,
+          geoLocation: geo,
+        });
+      }
+      if (catImages.length >= 6) break;
+    }
+    addUrl(
+      `${SITE_URL}/categories/${encodeURIComponent(catDef.slug)}`,
+      today,
+      "daily",
+      "0.9",
+      catImages
+    );
+  }
+
+  // 3. Province pages (/locations/:province)
+  for (const province of ZIMBABWE_PROVINCES) {
+    addUrl(
+      `${SITE_URL}/locations/${encodeURIComponent(province.slug)}`,
+      today,
+      "weekly",
+      province.featuredOnHomepage ? "0.8" : "0.7"
+    );
+  }
+
+  // 4. City, Town & Tourism Destination pages (/locations/:city) + Suburb pages (/locations/:city/:suburb)
+  for (const city of LOCATION_CITIES) {
+    const cityMatches = availableListings.filter((l) => {
+      const resolved = resolveListingLocation(l);
+      if (resolved.city?.slug === city.slug) return true;
+      const fallbackCity = findCityBySlugOrName(l.city || "");
+      return fallbackCity?.slug === city.slug;
+    });
+    const cityImages: SitemapImageEntry[] = [];
+    for (const l of cityMatches.slice(0, 6)) {
+      const imgs = getAllPublicListingImageUrls(l, SITE_URL, 1);
+      if (imgs[0]) {
+        const geo = [l.suburb, city.name, "Zimbabwe"].filter(Boolean).join(", ");
+        cityImages.push({
+          loc: imgs[0],
+          title: `${l.title} in ${city.name}`,
+          caption: `${l.propertyType} in ${geo}`,
+          geoLocation: geo,
+        });
+      }
+    }
+    addUrl(
+      `${SITE_URL}/locations/${encodeURIComponent(city.slug)}`,
+      today,
+      cityMatches.length > 0 ? "daily" : "weekly",
+      city.featuredOnHomepage || cityMatches.length > 0 ? "0.85" : "0.7",
+      cityImages
+    );
+
+    for (const suburb of city.suburbs || []) {
+      const subMatches = cityMatches.filter((l) => {
+        const resolved = resolveListingLocation(l);
+        return resolved.suburb?.slug === suburb.slug || matchesSuburbName(l.suburb || "", suburb);
+      });
+      const subImages: SitemapImageEntry[] = [];
+      for (const l of subMatches.slice(0, 4)) {
+        const imgs = getAllPublicListingImageUrls(l, SITE_URL, 1);
+        if (imgs[0]) {
+          subImages.push({
+            loc: imgs[0],
+            title: `${l.title} in ${suburb.name}, ${city.name}`,
+            geoLocation: `${suburb.name}, ${city.name}, Zimbabwe`,
+          });
+        }
+      }
+      addUrl(
+        `${SITE_URL}/locations/${encodeURIComponent(city.slug)}/${encodeURIComponent(suburb.slug)}`,
+        today,
+        subMatches.length > 0 ? "daily" : "weekly",
+        suburb.featuredOnHomepage || subMatches.length > 0 ? "0.8" : "0.65",
+        subImages
+      );
+    }
+  }
+
+  // 5. Active, non-expired individual listing pages (/listing/:id) with all real property photos
   for (const listing of availableListings) {
     const rawDate = String(listing.createdAt || "").trim();
     const parsedMs = rawDate ? Date.parse(rawDate) : NaN;
     const lastmod = !Number.isNaN(parsedMs) ? new Date(parsedMs).toISOString().slice(0, 10) : today;
-    addUrl(`${SITE_URL}/listing/${encodeURIComponent(String(listing.id))}`, lastmod, "daily", "0.8");
+    const locLabel = [listing.suburb, listing.city, "Zimbabwe"].filter(Boolean).join(", ");
+    const realImages = getAllPublicListingImageUrls(listing, SITE_URL, 5).map((imgLoc, idx) => ({
+      loc: imgLoc,
+      title: `${listing.title} – ${listing.propertyType} in ${[listing.suburb, listing.city].filter(Boolean).join(", ")} (Photo ${idx + 1})`,
+      caption: `${listing.propertyType} available in ${locLabel} for $${listing.price}/${listing.frequency || "Month"}`,
+      geoLocation: locLabel,
+    }));
+    addUrl(
+      `${SITE_URL}/listing/${encodeURIComponent(String(listing.id))}`,
+      lastmod,
+      "daily",
+      "0.85",
+      realImages
+    );
   }
 
   const xmlItems = Array.from(urlEntries.entries())
-    .map(
-      ([loc, meta]) => `  <url>
+    .map(([loc, meta]) => {
+      const imageXml = meta.images
+        .map(
+          (img) => `    <image:image>
+      <image:loc>${escapeHtml(img.loc)}</image:loc>
+      <image:title>${escapeHtml(img.title)}</image:title>${
+            img.caption ? `\n      <image:caption>${escapeHtml(img.caption)}</image:caption>` : ""
+          }${
+            img.geoLocation ? `\n      <image:geo_location>${escapeHtml(img.geoLocation)}</image:geo_location>` : ""
+          }
+    </image:image>`
+        )
+        .join("\n");
+      return `  <url>
     <loc>${escapeHtml(loc)}</loc>
     <lastmod>${escapeHtml(meta.lastmod)}</lastmod>
     <changefreq>${meta.changefreq}</changefreq>
-    <priority>${meta.priority}</priority>
-  </url>`
-    )
+    <priority>${meta.priority}</priority>${imageXml ? `\n${imageXml}` : ""}
+  </url>`;
+    })
     .join("\n");
 
   return `<?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+        xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
 ${xmlItems}
 </urlset>
 `;

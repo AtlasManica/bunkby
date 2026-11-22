@@ -397,7 +397,7 @@ async function processWhatsAppMessageInternal(
       const noResultsMsg =
         opts.requestedOffset > 0
           ? `✅ *You have reached the end of all matching listings${catNote}${locNote}.*\n\nTap *New Search* to refine your search or explore another area.`
-          : `🏡 No active${catNote} listings found${locNote ? locNote : ` in *"${locDisplay}"*`}.\n\n💡 *Try:* Broadening your area (e.g. *Harare*, *Bulawayo*, or *All Locations*), switching category, or posting a listing for free.`;
+          : `🏡 No active${catNote} listings are available${locNote ? locNote : ` in *"${locDisplay}"*`} right now.\n\nNew properties are added regularly, so please try again some other time.\n\n💡 *Try:* Broadening your area (e.g. *Harare*, *Bulawayo*, or *All Locations*), switching category, or posting a listing for free.`;
       queuePayload(
         createButtonMessage(
           phone,

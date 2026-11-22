@@ -2184,8 +2184,7 @@ export default function App() {
                 id="btn-login-header"
               >
                 <User className="w-3 h-3 text-white shrink-0" />
-                <span className="hidden xs:inline">Landlord Access</span>
-                <span className="xs:hidden">Sign In</span>
+                <span>Sign In</span>
               </button>
             )}
           </div>
@@ -2907,8 +2906,10 @@ export default function App() {
                     </h3>
                     <p className="text-xs sm:text-sm text-slate-500">
                       {committedLocationLabel
-                        ? `No active properties are currently listed in ${committedLocationLabel} matching your search criteria. Try searching another location, clearing filters, or checking availability on WhatsApp.`
-                        : "No listings matched your criteria. Try widening your search or clearing filters. Landlords can list rooms instantly for free!"}
+                        ? `There are no active properties listed in ${committedLocationLabel} right now. New properties are added regularly, so please try again some other time, search another nearby area, or check availability on WhatsApp.`
+                        : searchTerm.trim()
+                        ? `No active properties match "${searchTerm.trim()}" right now. New listings are added regularly, so please try again some other time or broaden your search.`
+                        : "No listings match your criteria right now. Please try again some other time as new properties are added regularly, or clear your filters to browse all listings."}
                     </p>
                     <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                       <button

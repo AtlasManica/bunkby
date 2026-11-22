@@ -1,5 +1,9 @@
 User-agent: *
 Allow: /
+Allow: /api/rooms/*/photo
+Allow: /api/rooms/*/photo.jpg
+Allow: /api/listings/*/photo
+Allow: /api/listings/*/photo.jpg
 Disallow: /api/
 Disallow: /admin
 Disallow: /admin.html
@@ -7,7 +11,18 @@ Disallow: /admin.html
 # Google & Gemini AI Crawlers
 User-agent: Googlebot
 Allow: /
+Allow: /api/rooms/*/photo
+Allow: /api/rooms/*/photo.jpg
+Allow: /api/listings/*/photo
+Allow: /api/listings/*/photo.jpg
 Disallow: /api/
+
+User-agent: Googlebot-Image
+Allow: /
+Allow: /api/rooms/*/photo
+Allow: /api/rooms/*/photo.jpg
+Allow: /api/listings/*/photo
+Allow: /api/listings/*/photo.jpg
 
 User-agent: Google-Extended
 Allow: /
@@ -20,10 +35,13 @@ Disallow: /api/
 # Microsoft & Bing AI Crawlers
 User-agent: Bingbot
 Allow: /
+Allow: /api/rooms/*/photo
+Allow: /api/rooms/*/photo.jpg
 Disallow: /api/
 
 User-agent: msnbot
 Allow: /
+Allow: /api/rooms/*/photo
 Disallow: /api/
 
 User-agent: Copilot
@@ -32,15 +50,18 @@ Disallow: /api/
 
 User-agent: BingPreview
 Allow: /
+Allow: /api/rooms/*/photo
 Disallow: /api/
 
 # Meta Crawlers
 User-agent: FacebookExternalHit
 Allow: /
+Allow: /api/rooms/*/photo
 Disallow: /api/
 
 User-agent: Facebot
 Allow: /
+Allow: /api/rooms/*/photo
 Disallow: /api/
 
 User-agent: Meta-ExternalAgent
@@ -49,6 +70,7 @@ Disallow: /api/
 
 User-agent: WhatsApp
 Allow: /
+Allow: /api/rooms/*/photo
 Disallow: /api/
 
 # General AI Crawlers & Anthropic
@@ -62,6 +84,7 @@ Disallow: /api/
 
 User-agent: Applebot
 Allow: /
+Allow: /api/rooms/*/photo
 Disallow: /api/
 
 User-agent: PerplexityBot
