@@ -328,6 +328,46 @@ export interface SeoPagePayload {
   ogImage: string;
   jsonLd: Record<string, any> | null;
   ssrHtml: string;
+  ssrData?: {
+    listings?: any[];
+    sharedListing?: any | null;
+    sharedListingStatus?: "found" | "unavailable" | "not_found";
+  };
+}
+
+function serializeListingForClient(rawListing: any): any {
+  const listing = normalizeListingRow(rawListing);
+  if (!listing) return null;
+  const publicImages = getAllPublicListingImageUrls(listing, "", 5);
+  return {
+    id: listing.id,
+    title: listing.title,
+    category: listing.category,
+    businessName: listing.businessName,
+    business_name: listing.business_name,
+    city: listing.city,
+    suburb: listing.suburb,
+    landmark: listing.landmark,
+    price: listing.price,
+    deposit: listing.deposit,
+    frequency: listing.frequency,
+    propertyType: listing.propertyType,
+    tenantType: listing.tenantType,
+    amenities: listing.amenities,
+    contactMethod: listing.contactMethod,
+    phone: listing.phone,
+    landlordName: listing.landlordName,
+    landlord_id: listing.landlord_id,
+    isVerifiedLandlord: listing.isVerifiedLandlord,
+    status: listing.status,
+    images: publicImages,
+    createdAt: listing.createdAt,
+    leadsCount: listing.leadsCount,
+    isPremium: listing.isPremium,
+    listingTier: listing.listingTier,
+    expiryDate: listing.expiryDate,
+    description: listing.description,
+  };
 }
 
 export function escapeHtml(input: string): string {
@@ -514,6 +554,10 @@ export function buildHomeSeo(activeListings: any[]): SeoPagePayload {
     ],
   };
 
+  const allNormalized = (activeListings || [])
+    .map(normalizeListingRow)
+    .filter((l) => l && isListingAvailable(l));
+
   return {
     httpStatus: 200,
     title,
@@ -526,6 +570,9 @@ export function buildHomeSeo(activeListings: any[]): SeoPagePayload {
     ogImage: selectFeaturedOgImage(recent),
     jsonLd,
     ssrHtml,
+    ssrData: {
+      listings: allNormalized.slice(0, 60).map(serializeListingForClient).filter(Boolean),
+    },
   };
 }
 
@@ -661,6 +708,11 @@ export function buildListingSeo(rawListing: any | null, idParam: string): SeoPag
         <h1 style="color:#052659;">Property Listing Not Found</h1>
         <p>This listing has been removed or does not exist. Explore currently available properties in Zimbabwe on <a href="/">BunkBy</a>.</p>
       </main>`,
+      ssrData: {
+        listings: [],
+        sharedListing: null,
+        sharedListingStatus: "not_found",
+      },
     };
   }
 
@@ -688,6 +740,11 @@ export function buildListingSeo(rawListing: any | null, idParam: string): SeoPag
         <p>The listing <strong>${escapeHtml(listing.title)}</strong> in ${escapeHtml(locationLabel)} is currently marked as <strong>${escapeHtml(listing.status)}</strong>.</p>
         <p><a href="/">Search available properties on BunkBy</a></p>
       </main>`,
+      ssrData: {
+        listings: [],
+        sharedListing: serializeListingForClient(listing),
+        sharedListingStatus: "unavailable",
+      },
     };
   }
 
@@ -820,6 +877,7 @@ export function buildListingSeo(rawListing: any | null, idParam: string): SeoPag
     </article>
   </main>`;
 
+  const serialized = serializeListingForClient(listing);
   return {
     httpStatus: 200,
     title,
@@ -832,6 +890,11 @@ export function buildListingSeo(rawListing: any | null, idParam: string): SeoPag
     ogImage,
     jsonLd,
     ssrHtml,
+    ssrData: {
+      listings: serialized ? [serialized] : [],
+      sharedListing: serialized,
+      sharedListingStatus: "found",
+    },
   };
 }
 
@@ -987,6 +1050,9 @@ export function buildCategorySeo(
     ogImage,
     jsonLd,
     ssrHtml,
+    ssrData: {
+      listings: available.slice(0, 60).map(serializeListingForClient).filter(Boolean),
+    },
   };
 }
 
@@ -1185,6 +1251,9 @@ export function buildLocationSeo(
       ogImage,
       jsonLd,
       ssrHtml,
+      ssrData: {
+        listings: matchedListings.slice(0, 60).map(serializeListingForClient).filter(Boolean),
+      },
     };
   }
 
@@ -1330,6 +1399,9 @@ export function buildLocationSeo(
       ogImage,
       jsonLd,
       ssrHtml,
+      ssrData: {
+        listings: matchedListings.slice(0, 60).map(serializeListingForClient).filter(Boolean),
+      },
     };
   }
 
@@ -1429,6 +1501,9 @@ export function buildLocationSeo(
       ogImage,
       jsonLd,
       ssrHtml,
+      ssrData: {
+        listings: matchedListings.slice(0, 60).map(serializeListingForClient).filter(Boolean),
+      },
     };
   }
 

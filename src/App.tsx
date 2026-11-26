@@ -48,8 +48,10 @@ import { AdminReportsPanel } from "./components/AdminReportsPanel";
 import { applyClientSeo } from "./utils/seoClient";
 import {
   CatalogLocationEntry,
+  buildCategorySeo,
   buildHomeSeo,
   buildListingSeo,
+  buildLocationSeo,
   buildWhatsAppSeo,
   findCityBySlugOrName,
   findProvinceBySlugOrName,
@@ -226,6 +228,53 @@ function extractSharedListingIdFromLocation(pathname?: string, search?: string):
   }
 }
 
+type ParsedSeoBrowseRoute =
+  | { kind: "category"; slug: "residential" | "hospitality" | "commercial" | "student"; path: string }
+  | { kind: "province"; slug: string; name: string; path: string }
+  | { kind: "city"; slug: string; name: string; path: string }
+  | { kind: "suburb"; citySlug: string; cityName: string; suburbSlug: string; suburbName: string; path: string };
+
+function parseSeoBrowseRoute(pathname?: string): ParsedSeoBrowseRoute | null {
+  if (typeof window === "undefined" && !pathname) return null;
+  const raw = String(pathname ?? window.location.pathname ?? "").replace(/\/+$/, "") || "/";
+  const catMatch = raw.match(/^\/categories\/([^/]+)$/);
+  if (catMatch) {
+    const slug = toSlug(catMatch[1]);
+    if (slug === "residential" || slug === "hospitality" || slug === "commercial" || slug === "student") {
+      return { kind: "category", slug, path: `/categories/${slug}` };
+    }
+    return null;
+  }
+  const subMatch = raw.match(/^\/locations\/([^/]+)\/([^/]+)$/);
+  if (subMatch) {
+    const cityDef = findCityBySlugOrName(subMatch[1]);
+    const suburbDef = cityDef ? findSuburbInCity(cityDef, subMatch[2]) : null;
+    if (cityDef && suburbDef) {
+      return {
+        kind: "suburb",
+        citySlug: cityDef.slug,
+        cityName: cityDef.name,
+        suburbSlug: suburbDef.slug,
+        suburbName: suburbDef.name,
+        path: `/locations/${cityDef.slug}/${suburbDef.slug}`,
+      };
+    }
+    return null;
+  }
+  const locMatch = raw.match(/^\/locations\/([^/]+)$/);
+  if (locMatch) {
+    const cityDef = findCityBySlugOrName(locMatch[1]);
+    if (cityDef) {
+      return { kind: "city", slug: cityDef.slug, name: cityDef.name, path: `/locations/${cityDef.slug}` };
+    }
+    const provDef = findProvinceBySlugOrName(locMatch[1]);
+    if (provDef) {
+      return { kind: "province", slug: provDef.slug, name: provDef.name, path: `/locations/${provDef.slug}` };
+    }
+  }
+  return null;
+}
+
 function saveUserProfileSession(profile: any) {
   try {
     if (profile?.role === "Admin") {
@@ -307,12 +356,29 @@ export default function App() {
   const [sharedListingId, setSharedListingId] = useState<string | null>(() =>
     extractSharedListingIdFromLocation()
   );
-  const [sharedListingFetched, setSharedListingFetched] = useState<RoomListing | null>(null);
+  const [sharedListingFetched, setSharedListingFetched] = useState<RoomListing | null>(() => {
+    try {
+      const ssr = (window as any).__BUNKBY_SSR_DATA__;
+      return ssr?.sharedListing || null;
+    } catch {
+      return null;
+    }
+  });
   const [sharedListingStatus, setSharedListingStatus] = useState<
-    "idle" | "loading" | "found" | "unavailable" | "not_found"
-  >(() => (extractSharedListingIdFromLocation() ? "loading" : "idle"));
+    "idle" | "loading" | "found" | "unavailable" | "not_found" | "error"
+  >(() => {
+    try {
+      const ssr = (window as any).__BUNKBY_SSR_DATA__;
+      if (ssr?.sharedListingStatus) return ssr.sharedListingStatus;
+    } catch {}
+    return extractSharedListingIdFromLocation() ? "loading" : "idle";
+  });
 
-  // Current active tab of the app (normalize /listing/:id directly into "/" Browse page)
+  // Current active tab of the app (normalize /listing/:id and /locations/* & /categories/* into "/" Browse page)
+  const [activeSeoBrowsePath, setActiveSeoBrowsePath] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    return parseSeoBrowseRoute(window.location.pathname)?.path || null;
+  });
   const [currentPath, setCurrentPath] = useState<string>(() => {
     if (typeof window === "undefined") return "/";
     const normalized = normalizeRoutePath(window.location.pathname);
@@ -320,9 +386,11 @@ export default function App() {
   });
   const [activeTab, setActiveTab] = useState<"browse" | "landlord" | "account" | "help">("browse");
 
-  // Room Listings State (hydrated instantaneously from sessionStorage cache when available)
+  // Room Listings State (hydrated instantaneously from SSR payload or sessionStorage cache when available)
   const [listings, setListings] = useState<any[]>(() => {
     try {
+      const ssr = (window as any).__BUNKBY_SSR_DATA__;
+      if (ssr && Array.isArray(ssr.listings)) return ssr.listings;
       const cached = sessionStorage.getItem("bunkby_listings_v1");
       if (cached) {
         const parsed = JSON.parse(cached);
@@ -333,6 +401,8 @@ export default function App() {
   });
   const [isLoading, setIsLoading] = useState<boolean>(() => {
     try {
+      const ssr = (window as any).__BUNKBY_SSR_DATA__;
+      if (ssr && Array.isArray(ssr.listings)) return false;
       const cached = sessionStorage.getItem("bunkby_listings_v1");
       if (cached) {
         const parsed = JSON.parse(cached);
@@ -349,6 +419,14 @@ export default function App() {
   const [allLandlords, setAllLandlords] = useState<any[]>([]);
 
   useEffect(() => {
+    // Search/AI crawler renders receive pre-hydrated SSR data and do not need /api fetches
+    try {
+      if ((window as any).__BUNKBY_SSR_DATA__) {
+        setIsLoading(false);
+        return;
+      }
+    } catch {}
+
     // Fetch directly from server DB (reusing early <head> prefetch when available)
     const loadListings = async () => {
       try {
@@ -451,6 +529,7 @@ export default function App() {
   }, []);
 
   const selectCatalogLocation = (entry: CatalogLocationEntry) => {
+    setActiveSeoBrowsePath(null);
     if (entry.locationType === "province") {
       setSelectedProvinceSlug(entry.slug);
       setSelectedCity("");
@@ -489,6 +568,7 @@ export default function App() {
   const commitLocationSearchInput = () => {
     const trimmed = locationInput.trim();
     if (!trimmed) {
+      setActiveSeoBrowsePath(null);
       setSelectedCity("");
       setSelectedSuburb("");
       setSelectedProvinceSlug("");
@@ -503,6 +583,7 @@ export default function App() {
       setIsLocationDropdownOpen(false);
       return;
     }
+    setActiveSeoBrowsePath(null);
     const matches = searchLocationsCatalogue(trimmed, 5);
     if (matches.length > 0) {
       selectCatalogLocation(matches[0]);
@@ -734,6 +815,32 @@ export default function App() {
       setSharedListingId(null);
       setSharedListingFetched(null);
       setSharedListingStatus("idle");
+      const seoRoute = parseSeoBrowseRoute(window.location.pathname);
+      if (seoRoute) {
+        setActiveSeoBrowsePath(seoRoute.path);
+        setCurrentPath("/");
+        setActiveTab("browse");
+        if (seoRoute.kind === "category") {
+          setSelectedCategory(seoRoute.slug);
+        } else if (seoRoute.kind === "province") {
+          setSelectedProvinceSlug(seoRoute.slug);
+          setSelectedCity("");
+          setSelectedSuburb("");
+          setLocationInput(`${seoRoute.name} Province`);
+        } else if (seoRoute.kind === "city") {
+          setSelectedProvinceSlug("");
+          setSelectedCity(seoRoute.name);
+          setSelectedSuburb("");
+          setLocationInput(seoRoute.name);
+        } else if (seoRoute.kind === "suburb") {
+          setSelectedProvinceSlug("");
+          setSelectedCity(seoRoute.cityName);
+          setSelectedSuburb(seoRoute.suburbName);
+          setLocationInput(`${seoRoute.suburbName}, ${seoRoute.cityName}`);
+        }
+        return;
+      }
+      setActiveSeoBrowsePath(null);
       setCurrentPath(normalized);
       const params = new URLSearchParams(window.location.search);
       const tab = params.get("tab");
@@ -766,6 +873,7 @@ export default function App() {
       const listingPathMatch = path.match(/^\/listing\/([^/?#]+)/);
       if (listingPathMatch && listingPathMatch[1]) {
         const targetId = decodeURIComponent(listingPathMatch[1]).trim();
+        setActiveSeoBrowsePath(null);
         setCurrentPath("/");
         setActiveTab("browse");
         setSharedListingId(targetId);
@@ -785,12 +893,14 @@ export default function App() {
           }
         }
         if (qListing) {
+          setActiveSeoBrowsePath(null);
           setSharedListingId(qListing.trim());
           setActiveTab("browse");
           setCurrentPath("/");
           window.history.pushState(null, "", `/?listing=${encodeURIComponent(qListing.trim())}`);
           return;
         }
+        setActiveSeoBrowsePath(null);
         setSharedListingId(null);
         setSharedListingFetched(null);
         setSharedListingStatus("idle");
@@ -800,6 +910,7 @@ export default function App() {
         window.history.pushState(null, "", `/${search}`);
         window.scrollTo({ top: 0, behavior: "smooth" });
       } else {
+        setActiveSeoBrowsePath(null);
         setSharedListingId(null);
         setSharedListingFetched(null);
         setSharedListingStatus("idle");
@@ -829,12 +940,34 @@ export default function App() {
       const linkedListingId = extractSharedListingIdFromLocation();
 
       if (linkedListingId) {
+        setActiveSeoBrowsePath(null);
         setSharedListingId(linkedListingId);
         setCurrentPath("/");
         setActiveTab("browse");
         try {
           window.history.replaceState(null, "", `/?listing=${encodeURIComponent(linkedListingId)}`);
         } catch {}
+        return;
+      }
+
+      const seoRoute = parseSeoBrowseRoute(window.location.pathname);
+      if (seoRoute) {
+        setActiveSeoBrowsePath(seoRoute.path);
+        setCurrentPath("/");
+        setActiveTab("browse");
+        if (seoRoute.kind === "category") {
+          setSelectedCategory(seoRoute.slug);
+        } else if (seoRoute.kind === "province") {
+          setSelectedProvinceSlug(seoRoute.slug);
+          setLocationInput(`${seoRoute.name} Province`);
+        } else if (seoRoute.kind === "city") {
+          setSelectedCity(seoRoute.name);
+          setLocationInput(seoRoute.name);
+        } else if (seoRoute.kind === "suburb") {
+          setSelectedCity(seoRoute.cityName);
+          setSelectedSuburb(seoRoute.suburbName);
+          setLocationInput(`${seoRoute.suburbName}, ${seoRoute.cityName}`);
+        }
         return;
       }
 
@@ -906,6 +1039,25 @@ export default function App() {
       return;
     }
 
+    try {
+      const ssr = (window as any).__BUNKBY_SSR_DATA__;
+      if (ssr && (ssr.sharedListing || ssr.sharedListingStatus)) {
+        const ssrMatch = ssr.sharedListing && String(ssr.sharedListing.id) === idKey ? ssr.sharedListing : null;
+        if (ssrMatch) {
+          setSharedListingFetched(ssrMatch);
+          setSharedListingStatus(ssr.sharedListingStatus || (isListingAvailable(ssrMatch) ? "found" : "unavailable"));
+          scrollToSharedProperty();
+          return;
+        }
+        if (ssr.sharedListingStatus === "not_found" || ssr.sharedListingStatus === "unavailable") {
+          setSharedListingFetched(ssr.sharedListing || null);
+          setSharedListingStatus(ssr.sharedListingStatus);
+          scrollToSharedProperty();
+          return;
+        }
+      }
+    } catch {}
+
     setSharedListingStatus("loading");
     fetch(`/api/rooms/${encodeURIComponent(idKey)}`, {
       headers: { Accept: "application/json" },
@@ -916,6 +1068,10 @@ export default function App() {
           setSharedListingFetched(null);
           setSharedListingStatus("not_found");
           scrollToSharedProperty();
+          return;
+        }
+        if (!res.ok && res.status !== 410) {
+          setSharedListingStatus("error");
           return;
         }
         const ct = (res.headers.get("content-type") || "").toLowerCase();
@@ -938,8 +1094,7 @@ export default function App() {
       })
       .catch(() => {
         if (!cancelled) {
-          setSharedListingStatus("not_found");
-          scrollToSharedProperty();
+          setSharedListingStatus("error");
         }
       });
 
@@ -948,9 +1103,12 @@ export default function App() {
     };
   }, [sharedListingId, listings]);
 
-  // Keep URL search query updated ONLY when on the homepage "/"
+  // Keep URL search query updated ONLY when on the homepage "/" (preserve /locations/* and /categories/* SEO paths while viewing them)
   useEffect(() => {
     if (currentPath !== "/") return;
+    if (activeSeoBrowsePath && activeTab === "browse" && !sharedListingId) {
+      return;
+    }
     try {
       const params = new URLSearchParams();
       if (sharedListingId && activeTab === "browse") {
@@ -975,7 +1133,7 @@ export default function App() {
       window.history.replaceState(null, "", newUrl);
     } catch (_) {}
   }, [
-    currentPath, sharedListingId, searchTerm, selectedProvinceSlug, selectedCity, selectedSuburb, selectedCategory,
+    currentPath, activeSeoBrowsePath, sharedListingId, searchTerm, selectedProvinceSlug, selectedCity, selectedSuburb, selectedCategory,
     selectedPropertyType, selectedAmenity, selectedTenantType,
     minPrice, maxPrice, sortBy, activeTab
   ]);
@@ -992,19 +1150,39 @@ export default function App() {
     if (sharedListingId && currentPath === "/" && activeTab === "browse") {
       const matched =
         listings.find((r) => String(r.id) === String(sharedListingId)) || sharedListingFetched || null;
+      // Only overwrite SSR robots/meta with noindex when server explicitly confirmed 404 or 410
+      if (!matched && sharedListingStatus !== "not_found" && sharedListingStatus !== "unavailable") {
+        return;
+      }
       applyClientSeo(buildListingSeo(matched, sharedListingId));
       return;
     }
 
     const active = listings.filter((r) => isListingAvailable(r));
     if (currentPath === "/") {
+      if (activeSeoBrowsePath && activeTab === "browse") {
+        const parsedRoute = parseSeoBrowseRoute(activeSeoBrowsePath);
+        if (parsedRoute?.kind === "category") {
+          applyClientSeo(buildCategorySeo(active, parsedRoute.slug));
+          return;
+        }
+        if (parsedRoute?.kind === "suburb") {
+          applyClientSeo(buildLocationSeo(active, parsedRoute.citySlug, parsedRoute.suburbSlug));
+          return;
+        }
+        if (parsedRoute?.kind === "city" || parsedRoute?.kind === "province") {
+          applyClientSeo(buildLocationSeo(active, parsedRoute.slug));
+          return;
+        }
+      }
+
       const homeSeo = buildHomeSeo(active);
       if (activeTab !== "browse") {
         homeSeo.robots = "noindex, follow";
       }
       applyClientSeo(homeSeo);
     }
-  }, [currentPath, listings, activeTab, sharedListingId, sharedListingFetched]);
+  }, [currentPath, activeSeoBrowsePath, listings, isLoading, activeTab, sharedListingId, sharedListingFetched, sharedListingStatus]);
 
 
 
@@ -2026,6 +2204,7 @@ export default function App() {
   });
 
   const clearAllFilters = () => {
+    setActiveSeoBrowsePath(null);
     setSharedListingId(null);
     setSharedListingFetched(null);
     setSharedListingStatus("idle");
@@ -2332,6 +2511,7 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       if (sharedListingId) clearSharedListing();
+                      if (activeSeoBrowsePath) setActiveSeoBrowsePath(null);
                       setSelectedCategory("all");
                       setSelectedPropertyType("");
                     }}
@@ -2352,6 +2532,7 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       if (sharedListingId) clearSharedListing();
+                      if (activeSeoBrowsePath) setActiveSeoBrowsePath(null);
                       setSelectedCategory("residential");
                       setSelectedPropertyType("");
                     }}
@@ -2372,6 +2553,7 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       if (sharedListingId) clearSharedListing();
+                      if (activeSeoBrowsePath) setActiveSeoBrowsePath(null);
                       setSelectedCategory("hospitality");
                       setSelectedPropertyType("");
                     }}
@@ -2391,6 +2573,7 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       if (sharedListingId) clearSharedListing();
+                      if (activeSeoBrowsePath) setActiveSeoBrowsePath(null);
                       setSelectedCategory("commercial");
                       setSelectedPropertyType("");
                     }}
@@ -2410,6 +2593,7 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       if (sharedListingId) clearSharedListing();
+                      if (activeSeoBrowsePath) setActiveSeoBrowsePath(null);
                       setSelectedCategory("student");
                       setSelectedPropertyType("");
                     }}
@@ -2494,6 +2678,7 @@ export default function App() {
                         setIsLocationDropdownOpen(Boolean(val.trim()));
                         setActiveSuggestionIndex(-1);
                         if (!val.trim()) {
+                          if (activeSeoBrowsePath) setActiveSeoBrowsePath(null);
                           setSelectedCity("");
                           setSelectedSuburb("");
                           setSelectedProvinceSlug("");
@@ -2530,6 +2715,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => {
+                          if (activeSeoBrowsePath) setActiveSeoBrowsePath(null);
                           setLocationInput("");
                           setSelectedCity("");
                           setSelectedSuburb("");
@@ -2639,6 +2825,7 @@ export default function App() {
                       value={selectedSuburb}
                       onChange={(e) => {
                         const val = e.target.value;
+                        if (activeSeoBrowsePath) setActiveSeoBrowsePath(null);
                         setSelectedSuburb(val);
                         setSelectedProvinceSlug("");
                         setCustomLocationQuery("");
@@ -2662,7 +2849,10 @@ export default function App() {
                     <label className="text-[10px] font-mono text-slate-400 font-semibold uppercase">Property Type</label>
                     <select
                       value={selectedPropertyType}
-                      onChange={(e) => setSelectedPropertyType(e.target.value)}
+                      onChange={(e) => {
+                        if (activeSeoBrowsePath) setActiveSeoBrowsePath(null);
+                        setSelectedPropertyType(e.target.value);
+                      }}
                       className="w-full text-xs font-semibold py-1.5 px-2 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer focus:outline-none text-slate-700"
                     >
                       <option value="">All Types</option>
@@ -2682,7 +2872,10 @@ export default function App() {
                     <label className="text-[10px] font-mono text-slate-400 font-semibold uppercase">Amenity</label>
                     <select
                       value={selectedAmenity}
-                      onChange={(e) => setSelectedAmenity(e.target.value)}
+                      onChange={(e) => {
+                        if (activeSeoBrowsePath) setActiveSeoBrowsePath(null);
+                        setSelectedAmenity(e.target.value);
+                      }}
                       className="w-full text-xs font-semibold py-1.5 px-2 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer focus:outline-none"
                     >
                       <option value="">Any Amenity</option>
@@ -2697,7 +2890,10 @@ export default function App() {
                     <label className="text-[10px] font-mono text-slate-400 font-semibold uppercase">Tenant / Guest</label>
                     <select
                       value={selectedTenantType}
-                      onChange={(e) => setSelectedTenantType(e.target.value)}
+                      onChange={(e) => {
+                        if (activeSeoBrowsePath) setActiveSeoBrowsePath(null);
+                        setSelectedTenantType(e.target.value);
+                      }}
                       className="w-full text-xs font-semibold py-1.5 px-2 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer focus:outline-none text-slate-700"
                     >
                       <option value="">Any seeking type</option>
@@ -2716,7 +2912,10 @@ export default function App() {
                         type="number" 
                         placeholder="Min" 
                         value={minPrice}
-                        onChange={(e) => setMinPrice(e.target.value === "" ? "" : Number(e.target.value))}
+                        onChange={(e) => {
+                          if (activeSeoBrowsePath) setActiveSeoBrowsePath(null);
+                          setMinPrice(e.target.value === "" ? "" : Number(e.target.value));
+                        }}
                         className="w-full text-xs py-1 px-1.5 border border-slate-200 rounded-md bg-slate-50 text-center"
                       />
                       <span className="text-slate-400 text-[10px]">-</span>
@@ -2724,7 +2923,10 @@ export default function App() {
                         type="number" 
                         placeholder="Max" 
                         value={maxPrice}
-                        onChange={(e) => setMaxPrice(e.target.value === "" ? "" : Number(e.target.value))}
+                        onChange={(e) => {
+                          if (activeSeoBrowsePath) setActiveSeoBrowsePath(null);
+                          setMaxPrice(e.target.value === "" ? "" : Number(e.target.value));
+                        }}
                         className="w-full text-xs py-1 px-1.5 border border-slate-200 rounded-md bg-slate-50 text-center"
                       />
                     </div>

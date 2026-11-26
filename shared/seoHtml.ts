@@ -89,6 +89,20 @@ export function injectSeoIntoHtml(
     html = html.replace(jsonLdRegex, "");
   }
 
+  // Inject lightweight SSR listing payload for search/AI renderers before early prefetch script
+  html = html.replace(/<script\s+id=["']bunkby-ssr-data["'][^>]*>[\s\S]*?<\/script>/gi, "");
+  if (includeSsrBody && seo.ssrData) {
+    const ssrDataScript = `<script id="bunkby-ssr-data">window.__BUNKBY_SSR_DATA__=${escapeJsonForScript(
+      seo.ssrData
+    )};</script>`;
+    const viewportMetaPattern = /(<meta\s+name=["']viewport["'][^>]*>)/i;
+    if (viewportMetaPattern.test(html)) {
+      html = html.replace(viewportMetaPattern, `$1\n    ${ssrDataScript}`);
+    } else {
+      html = html.replace(/<\/head>/i, `    ${ssrDataScript}\n  </head>`);
+    }
+  }
+
   const markerPattern = /<!--\s*SSR_ROOT_START\s*-->[\s\S]*?<!--\s*SSR_ROOT_END\s*-->/i;
   const bootShellPattern = /<!--\s*BOOT_SHELL_START\s*-->[\s\S]*?<!--\s*BOOT_SHELL_END\s*-->/i;
 
