@@ -91,6 +91,7 @@ export interface RoomListing {
   createdAt: string;
   created_at?: string;
   leadsCount: number; // Traffic count
+  viewsCount?: number; // Recorded property detail views
   isPremium?: boolean;
   listingTier?: "free" | "paid";
   expiryDate?: string;

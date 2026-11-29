@@ -93,7 +93,10 @@ export interface PaginatedSearchResult {
  * Parses incoming Meta WhatsApp Cloud API webhook request bodies
  * as well as legacy/custom JSON payloads.
  */
-export function parseIncomingWhatsAppWebhook(body: any): ParsedWhatsAppInput | null {
+export function parseIncomingWhatsAppWebhook(
+  body: any,
+  options?: { strictMetaOnly?: boolean }
+): ParsedWhatsAppInput | null {
   if (!body) return null;
 
   // Meta Cloud API structure: entry[0].changes[0].value
@@ -158,8 +161,12 @@ export function parseIncomingWhatsAppWebhook(body: any): ParsedWhatsAppInput | n
     };
   }
 
-  // Fallback for custom / simulator payloads: { phone, text }
-  const rawPhone = body.phone || body.phoneNumber || body.phone_number || body.from || body.From || "";
+  if (options?.strictMetaOnly) {
+    return null;
+  }
+
+  // Fallback for local dev / simulator payloads: { phone, text }
+  const rawPhone = body.phone || body.from || body.phoneNumber || body.phone_number || body.From || "";
   const rawText = body.text || body.message || body.body || body.Body || "";
 
   if (rawPhone) {

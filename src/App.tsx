@@ -1,4 +1,6 @@
 import { compressImageFile } from "./utils/imageCompressor";
+import { formatPhoneTelHref, trackPropertyEvent } from "./utils/analyticsClient";
+import type { PortfolioAnalyticsSummary, PropertyAnalyticsMetrics } from "../shared/analytics";
 
 // Helper to extract the 1st (primary) photo for any room listing
 // Safely handles JSON array strings, array objects, single URLs, or fallback placeholders
@@ -47,6 +49,7 @@ import { WhatsAppLandingPage } from "./components/WhatsAppLandingPage";
 import { AdminReportsPanel } from "./components/AdminReportsPanel";
 import { applyClientSeo } from "./utils/seoClient";
 import {
+  BUNKBY_WHATSAPP_WELCOME_MESSAGE,
   CatalogLocationEntry,
   buildCategorySeo,
   buildHomeSeo,
@@ -117,7 +120,8 @@ import {
   EyeOff,
   RotateCcw,
   Flag,
-  Filter
+  Filter,
+  BarChart3
 } from "lucide-react";
 import { RoomListing, PropertyType, TenantType, ContactMethod, RentFrequency, ListingCategory } from "./types";
 import { 
@@ -607,13 +611,60 @@ export default function App() {
   });
   const [cardActivePhotoIdx, setCardActivePhotoIdx] = useState<Record<string, number>>({});
   const [copiedListingId, setCopiedListingId] = useState<string | null>(null);
+  const [modalCopiedId, setModalCopiedId] = useState<string | null>(null);
+  const trackedSharedListingRef = useRef<string | null>(null);
+
+  const recordPropertyView = async (room: RoomListing | null | undefined) => {
+    if (!room || room.isSample) return;
+    const result = await trackPropertyEvent(room.id, "view", {
+      isAdmin: userProfile?.role === "Admin",
+      isSample: Boolean(room.isSample),
+    });
+    if (result.recorded) {
+      const targetKey = String(room.id);
+      setListings((prev) =>
+        prev.map((item) =>
+          String(item.id) === targetKey
+            ? { ...item, viewsCount: (item.viewsCount || 0) + 1 }
+            : item
+        )
+      );
+      setSharedListingFetched((prev) =>
+        prev && String(prev.id) === targetKey
+          ? { ...prev, viewsCount: (prev.viewsCount || 0) + 1 }
+          : prev
+      );
+      setSelectedListingDetail((prev) =>
+        prev && String(prev.id) === targetKey
+          ? { ...prev, viewsCount: (prev.viewsCount || 0) + 1 }
+          : prev
+      );
+    }
+  };
 
   const toggleCardExpanded = (listingId: string) => {
+    const willExpand = !expandedCardIds[listingId];
     setExpandedCardIds((prev) => ({
       ...prev,
       [listingId]: !prev[listingId],
     }));
+    if (willExpand) {
+      const matched =
+        listings.find((item) => String(item.id) === String(listingId)) ||
+        (sharedListingFetched && String(sharedListingFetched.id) === String(listingId)
+          ? sharedListingFetched
+          : null);
+      if (matched) {
+        void recordPropertyView(matched);
+      }
+    }
   };
+
+  useEffect(() => {
+    if (selectedListingDetail) {
+      void recordPropertyView(selectedListingDetail);
+    }
+  }, [selectedListingDetail?.id]);
 
   // Report Suspicious Listing Modal State
   const [isReportModalOpen, setIsReportModalOpen] = useState(false);
@@ -730,6 +781,54 @@ export default function App() {
       cancelled = true;
     };
   }, [userProfile?.role, userProfile?.token]);
+
+  // Landlord Property Analytics State (fetched strictly server-side per authenticated landlord)
+  const [landlordAnalyticsSummary, setLandlordAnalyticsSummary] = useState<PortfolioAnalyticsSummary | null>(null);
+  const [landlordAnalyticsById, setLandlordAnalyticsById] = useState<Record<string, PropertyAnalyticsMetrics>>({});
+  const [isLoadingAnalytics, setIsLoadingAnalytics] = useState(false);
+
+  useEffect(() => {
+    if (activeTab !== "landlord" || !userProfile?.token) {
+      if (!userProfile?.token) {
+        setLandlordAnalyticsSummary(null);
+        setLandlordAnalyticsById({});
+      }
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingAnalytics(true);
+    fetch("/api/analytics/landlord", {
+      headers: {
+        Accept: "application/json",
+        "x-landlord-token": userProfile.token,
+      },
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return res.json().catch(() => null);
+      })
+      .then((data) => {
+        if (cancelled || !data) return;
+        if (data.summary) {
+          setLandlordAnalyticsSummary(data.summary);
+        }
+        if (Array.isArray(data.properties)) {
+          const map: Record<string, PropertyAnalyticsMetrics> = {};
+          for (const prop of data.properties) {
+            map[String(prop.listingId)] = prop;
+          }
+          setLandlordAnalyticsById(map);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setIsLoadingAnalytics(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, userProfile?.token, listings.length]);
 
   // Soft Gate State for Lead Tracking (saves name/phone to local storage)
   const [isSoftGateOpen, setIsSoftGateOpen] = useState(false);
@@ -1103,6 +1202,21 @@ export default function App() {
     };
   }, [sharedListingId, listings]);
 
+  // Record a view once when a visitor lands directly on a shared property detail URL
+  useEffect(() => {
+    if (!sharedListingId) {
+      trackedSharedListingRef.current = null;
+      return;
+    }
+    const idKey = String(sharedListingId);
+    const matched =
+      listings.find((l) => String(l.id) === idKey) || sharedListingFetched;
+    if (matched && sharedListingStatus === "found" && trackedSharedListingRef.current !== idKey) {
+      trackedSharedListingRef.current = idKey;
+      void recordPropertyView(matched);
+    }
+  }, [sharedListingId, sharedListingStatus, sharedListingFetched, listings]);
+
   // Keep URL search query updated ONLY when on the homepage "/" (preserve /locations/* and /categories/* SEO paths while viewing them)
   useEffect(() => {
     if (currentPath !== "/") return;
@@ -1449,7 +1563,7 @@ export default function App() {
           hasPin: true,
           isVerified: data.landlord.isVerified || data.landlord.verification_status === 'verified' || false,
           whatsappLinked: true,
-          role: data.landlord.role || (profileName === "Tatenda E. Chikura" ? "Admin" : "Landlord")
+          role: data.landlord.role || "Landlord"
         };
         setUserProfile(profile);
         saveUserProfileSession(profile);
@@ -2011,9 +2125,13 @@ export default function App() {
       return;
     }
 
-    // Record view lead statistic
+    // Record view lead statistic & WhatsApp analytics click
     setListings(prev => prev.map(item => String(item.id) === String(room.id) ? { ...item, leadsCount: (item.leadsCount || 0) + 1 } : item));
     fetch(`/api/rooms/${room.id}/lead`, { method: "POST" }).catch(e => console.error("Failed to update lead count", e));
+    void trackPropertyEvent(room.id, "whatsapp_click", {
+      isAdmin: userProfile?.role === "Admin",
+      isSample: Boolean(room.isSample),
+    });
 
     // Direct prefilled whatsapp text with renter / guest details!
     const isHospitality = room.category === "hospitality" || 
@@ -2495,7 +2613,7 @@ export default function App() {
 
                   <a
                     id="hero-whatsapp-cta"
-                    href={getBunkByWhatsAppUrl("Hi BunkBy! I would like to find accommodation.")}
+                    href={getBunkByWhatsAppUrl(BUNKBY_WHATSAPP_WELCOME_MESSAGE)}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="w-full justify-center group bg-white hover:bg-[#FF7900] text-[#052659] hover:text-white border border-slate-200 hover:border-[#FF7900] font-bold px-2.5 sm:px-4 py-2 sm:py-2.5 rounded-xl shadow-md transition-all text-[11px] sm:text-sm inline-flex items-center gap-1.5 min-h-[38px] sm:min-h-[42px] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF7900]"
@@ -2977,7 +3095,7 @@ export default function App() {
                       Find Your Next Place on WhatsApp
                     </h2>
                     <a
-                      href={getBunkByWhatsAppUrl("Hi BunkBy! I would like to find accommodation.")}
+                      href={getBunkByWhatsAppUrl(BUNKBY_WHATSAPP_WELCOME_MESSAGE)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="text-[9px] sm:text-xs font-sans font-semibold text-emerald-700 hover:text-emerald-800 no-underline transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#15803d] rounded-xs whitespace-nowrap"
@@ -3006,7 +3124,7 @@ export default function App() {
 
                 <a
                   id="promo-whatsapp-cta"
-                  href={getBunkByWhatsAppUrl("Hi BunkBy! I would like to find accommodation.")}
+                  href={getBunkByWhatsAppUrl(BUNKBY_WHATSAPP_WELCOME_MESSAGE)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="bg-[#15803d] hover:bg-[#166534] text-white font-bold text-[9.5px] sm:text-xs px-2 sm:px-3.5 py-1.5 sm:py-2 rounded-lg sm:rounded-xl shadow-xs transition-colors inline-flex items-center justify-center gap-1 sm:gap-1.5 min-h-[28px] sm:min-h-[38px] whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#052659]"
@@ -3122,7 +3240,7 @@ export default function App() {
                       </button>
                       {committedLocationLabel && (
                         <a
-                          href={getBunkByWhatsAppUrl(`Hi BunkBy! I am looking for accommodation in ${committedLocationLabel}.`)}
+                          href={getBunkByWhatsAppUrl(BUNKBY_WHATSAPP_WELCOME_MESSAGE)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="bg-[#15803d] hover:bg-[#166534] text-white text-xs font-bold px-4 py-2 rounded-xl transition-colors"
@@ -3404,7 +3522,7 @@ export default function App() {
                                   </div>
                                 )}
 
-                                {/* Advertiser details */}
+                                {/* Advertiser details & public view count */}
                                 <div className="bg-slate-50 rounded-xl p-3 border border-slate-200/80 flex items-center justify-between gap-2 flex-wrap">
                                   <div className="min-w-0">
                                     <span className="text-[10px] font-mono font-bold uppercase text-slate-400 block">
@@ -3417,17 +3535,51 @@ export default function App() {
                                       Contact via {room.contactMethod || "Call / WhatsApp"}
                                     </p>
                                   </div>
-                                  {room.isVerifiedLandlord ? (
-                                    <span className="bg-emerald-100 text-emerald-800 font-bold uppercase text-[9.5px] px-2 py-1 rounded-full flex items-center gap-1 font-mono shrink-0">
-                                      <CheckCircle className="w-3 h-3 text-emerald-600" />
-                                      <span>Verified</span>
-                                    </span>
-                                  ) : (
-                                    <span className="bg-slate-200/80 text-slate-600 font-medium text-[9.5px] px-2 py-1 rounded-full font-mono shrink-0">
-                                      Direct Listing
-                                    </span>
-                                  )}
+                                  <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                                    {(() => {
+                                      const telHref = formatPhoneTelHref(room.phone);
+                                      if (!telHref) return null;
+                                      return (
+                                        <a
+                                          href={telHref}
+                                          onClick={() => {
+                                            void trackPropertyEvent(room.id, "phone_click", {
+                                              isAdmin: userProfile?.role === "Admin",
+                                              isSample: Boolean(room.isSample),
+                                            });
+                                          }}
+                                          className="bg-white hover:bg-slate-100 text-[#052659] border border-slate-200 font-bold text-[10px] px-2.5 py-1 rounded-full flex items-center gap-1 transition-colors"
+                                        >
+                                          <Phone className="w-3 h-3 text-[#FF7A00]" />
+                                          <span>Call Host</span>
+                                        </a>
+                                      );
+                                    })()}
+                                    {room.isVerifiedLandlord ? (
+                                      <span className="bg-emerald-100 text-emerald-800 font-bold uppercase text-[9.5px] px-2 py-1 rounded-full flex items-center gap-1 font-mono shrink-0">
+                                        <CheckCircle className="w-3 h-3 text-emerald-600" />
+                                        <span>Verified</span>
+                                      </span>
+                                    ) : (
+                                      <span className="bg-slate-200/80 text-slate-600 font-medium text-[9.5px] px-2 py-1 rounded-full font-mono shrink-0">
+                                        Direct Listing
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
+
+                                {/* Subtle Public Property View Counter */}
+                                {!room.isSample && (
+                                  <div className="flex items-center justify-between text-[11px] text-slate-500 px-1">
+                                    <span className="inline-flex items-center gap-1.5 font-medium">
+                                      <Eye className="w-3.5 h-3.5 text-slate-400" />
+                                      <span>
+                                        {(room.viewsCount ?? 0).toLocaleString()} {(room.viewsCount ?? 0) === 1 ? "view" : "views"}
+                                      </span>
+                                    </span>
+                                    <span className="text-[10px] font-mono text-slate-400">Listing #{room.id}</span>
+                                  </div>
+                                )}
 
                                 {/* Trust notice + Share / Report utilities */}
                                 <div className="p-2.5 bg-amber-50/80 border border-amber-200/70 rounded-xl space-y-2">
@@ -3437,11 +3589,16 @@ export default function App() {
                                   <div className="flex items-center justify-between gap-2 pt-0.5">
                                     <button
                                       type="button"
-                                      onClick={() => {
+                                      onClick={(e) => {
+                                        e.stopPropagation();
                                         const shareUrl = `${window.location.origin}/?listing=${encodeURIComponent(cardKey)}`;
                                         if (navigator.clipboard?.writeText) {
                                           navigator.clipboard.writeText(shareUrl).catch(() => {});
                                         }
+                                        void trackPropertyEvent(room.id, "share", {
+                                          isAdmin: userProfile?.role === "Admin",
+                                          isSample: Boolean(room.isSample),
+                                        });
                                         setCopiedListingId(cardKey);
                                         window.setTimeout(() => {
                                           setCopiedListingId((curr) => (curr === cardKey ? null : curr));
@@ -3460,17 +3617,6 @@ export default function App() {
                                           <span>Copy Share Link</span>
                                         </>
                                       )}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setReportingListing(room);
-                                        setIsReportModalOpen(true);
-                                      }}
-                                      className="text-[11px] font-bold text-red-600 hover:text-red-700 hover:underline flex items-center gap-1 cursor-pointer"
-                                    >
-                                      <AlertTriangle className="w-3 h-3" />
-                                      <span>Report Listing</span>
                                     </button>
                                   </div>
                                 </div>
@@ -3509,6 +3655,27 @@ export default function App() {
                             <Phone className="w-3.5 h-3.5 text-white fill-white/15" />
                             <span>{isHospitality ? "Inquire" : "Contact Host"}</span>
                           </button>
+                        </div>
+
+                        {/* Unobtrusive persistent Report Listing action on every property card */}
+                        <div className="pt-1.5 border-t border-slate-100/80 flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            data-testid={`report-listing-btn-${room.id}`}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setReportingListing(room);
+                              setIsReportModalOpen(true);
+                            }}
+                            aria-label={`Report Listing: ${room.title}`}
+                            title="Report suspicious or inaccurate listing"
+                            className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-500 hover:text-red-600 hover:bg-red-50/80 px-1.5 py-1 -ml-1.5 rounded-lg transition-colors cursor-pointer"
+                          >
+                            <Flag className="w-3 h-3 shrink-0" />
+                            <span>Report Listing</span>
+                          </button>
+                          <span className="text-[10px] font-mono text-slate-400">#{room.id}</span>
                         </div>
 
                       </div>
@@ -3705,6 +3872,90 @@ export default function App() {
                 </p>
               </div>
 
+              {/* Landlord Overall Portfolio Analytics Summary */}
+              <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-xs space-y-4">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <div className="w-8 h-8 rounded-xl bg-[#052659]/10 text-[#052659] flex items-center justify-center">
+                      <BarChart3 className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm sm:text-base font-bold text-slate-900 font-display">
+                        Property Analytics Overview
+                      </h3>
+                      <p className="text-[11px] text-slate-500">
+                        Live activity across your BunkBy properties (Africa/Harare time)
+                      </p>
+                    </div>
+                  </div>
+                  {isLoadingAnalytics && (
+                    <span className="text-[11px] font-mono text-slate-400">Refreshing metrics...</span>
+                  )}
+                </div>
+
+                {(() => {
+                  const summary = landlordAnalyticsSummary || {
+                    propertyCount: 0,
+                    totalViews: 0,
+                    uniqueVisitors: 0,
+                    viewsToday: 0,
+                    uniqueVisitorsToday: 0,
+                    views7d: 0,
+                    uniqueVisitors7d: 0,
+                    views30d: 0,
+                    uniqueVisitors30d: 0,
+                    whatsappClicks: 0,
+                    whatsappClicksToday: 0,
+                    whatsappClicks7d: 0,
+                    whatsappClicks30d: 0,
+                    phoneClicks: 0,
+                    phoneClicksToday: 0,
+                    phoneClicks7d: 0,
+                    phoneClicks30d: 0,
+                    shares: 0,
+                    sharesToday: 0,
+                    shares7d: 0,
+                    shares30d: 0,
+                  };
+                  return (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5">
+                      <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
+                        <span className="text-[10px] font-mono uppercase text-slate-400 block">Total Views</span>
+                        <span className="text-lg font-display font-black text-slate-900">{summary.totalViews.toLocaleString()}</span>
+                      </div>
+                      <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
+                        <span className="text-[10px] font-mono uppercase text-slate-400 block">Unique Visitors</span>
+                        <span className="text-lg font-display font-black text-[#052659]">{summary.uniqueVisitors.toLocaleString()}</span>
+                      </div>
+                      <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
+                        <span className="text-[10px] font-mono uppercase text-slate-400 block">Today</span>
+                        <span className="text-lg font-display font-black text-slate-900">{summary.viewsToday.toLocaleString()}</span>
+                      </div>
+                      <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
+                        <span className="text-[10px] font-mono uppercase text-slate-400 block">Last 7 Days</span>
+                        <span className="text-lg font-display font-black text-slate-900">{summary.views7d.toLocaleString()}</span>
+                      </div>
+                      <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
+                        <span className="text-[10px] font-mono uppercase text-slate-400 block">Last 30 Days</span>
+                        <span className="text-lg font-display font-black text-slate-900">{summary.views30d.toLocaleString()}</span>
+                      </div>
+                      <div className="bg-emerald-50/70 rounded-xl p-3 border border-emerald-100">
+                        <span className="text-[10px] font-mono uppercase text-emerald-700 block">WhatsApp Clicks</span>
+                        <span className="text-lg font-display font-black text-emerald-800">{summary.whatsappClicks.toLocaleString()}</span>
+                      </div>
+                      <div className="bg-sky-50/70 rounded-xl p-3 border border-sky-100">
+                        <span className="text-[10px] font-mono uppercase text-sky-700 block">Phone Clicks</span>
+                        <span className="text-lg font-display font-black text-sky-900">{summary.phoneClicks.toLocaleString()}</span>
+                      </div>
+                      <div className="bg-orange-50/70 rounded-xl p-3 border border-orange-100">
+                        <span className="text-[10px] font-mono uppercase text-orange-700 block">Shares</span>
+                        <span className="text-lg font-display font-black text-orange-700">{summary.shares.toLocaleString()}</span>
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+
               {/* Landlord portfolio list */}
               <div>
                 <h3 className="text-base font-bold text-slate-900 mb-4 flex items-center gap-2 font-display">
@@ -3829,14 +4080,61 @@ export default function App() {
                                 )}
                               </div>
 
-                              {/* Leads View metric */}
-                              <div className="bg-slate-50 rounded-xl p-2.5 flex items-center justify-between text-xs font-semibold">
-                                <span className="text-slate-500 flex items-center gap-1">
-                                  <TrendingUp className="w-3.5 h-3.5 text-orange-500" />
-                                  <span>Direct Inquiries</span>
-                                </span>
-                                <span className="text-orange-500 font-bold bg-orange-50 rounded px-2 py-0.5">{room.leadsCount || 0} Leads</span>
-                              </div>
+                              {/* Per-Property Analytics Breakdown */}
+                              {(() => {
+                                const stats = landlordAnalyticsById[String(room.id)];
+                                const totalViews = stats?.totalViews ?? room.viewsCount ?? 0;
+                                const uniqueVisitors = stats?.uniqueVisitors ?? 0;
+                                const viewsToday = stats?.viewsToday ?? 0;
+                                const views7d = stats?.views7d ?? 0;
+                                const views30d = stats?.views30d ?? 0;
+                                const whatsappClicks = stats?.whatsappClicks ?? 0;
+                                const phoneClicks = stats?.phoneClicks ?? 0;
+                                const shares = stats?.shares ?? 0;
+                                return (
+                                  <div className="bg-slate-50 rounded-xl p-3 border border-slate-200/80 space-y-2.5 text-xs">
+                                    <div className="flex items-center justify-between">
+                                      <span className="text-[10px] font-mono font-bold uppercase text-slate-500 flex items-center gap-1">
+                                        <TrendingUp className="w-3.5 h-3.5 text-orange-500" />
+                                        <span>Property Analytics</span>
+                                      </span>
+                                      <span className="text-orange-600 font-bold bg-orange-50 rounded px-2 py-0.5 text-[11px]">
+                                        {room.leadsCount || 0} Leads
+                                      </span>
+                                    </div>
+                                    <div className="grid grid-cols-3 gap-1.5 text-center">
+                                      <div className="bg-white rounded-lg p-1.5 border border-slate-100">
+                                        <span className="text-[9px] font-mono uppercase text-slate-400 block">Total Views</span>
+                                        <span className="font-bold text-slate-900">{totalViews}</span>
+                                      </div>
+                                      <div className="bg-white rounded-lg p-1.5 border border-slate-100">
+                                        <span className="text-[9px] font-mono uppercase text-slate-400 block">Visitors</span>
+                                        <span className="font-bold text-[#052659]">{uniqueVisitors}</span>
+                                      </div>
+                                      <div className="bg-white rounded-lg p-1.5 border border-slate-100">
+                                        <span className="text-[9px] font-mono uppercase text-slate-400 block">Today</span>
+                                        <span className="font-bold text-slate-900">{viewsToday}</span>
+                                      </div>
+                                      <div className="bg-white rounded-lg p-1.5 border border-slate-100">
+                                        <span className="text-[9px] font-mono uppercase text-slate-400 block">7 Days</span>
+                                        <span className="font-bold text-slate-900">{views7d}</span>
+                                      </div>
+                                      <div className="bg-white rounded-lg p-1.5 border border-slate-100">
+                                        <span className="text-[9px] font-mono uppercase text-slate-400 block">30 Days</span>
+                                        <span className="font-bold text-slate-900">{views30d}</span>
+                                      </div>
+                                      <div className="bg-white rounded-lg p-1.5 border border-slate-100">
+                                        <span className="text-[9px] font-mono uppercase text-slate-400 block">Shares</span>
+                                        <span className="font-bold text-orange-600">{shares}</span>
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center justify-between text-[11px] pt-0.5 text-slate-600">
+                                      <span>WhatsApp Clicks: <strong className="text-emerald-700">{whatsappClicks}</strong></span>
+                                      <span>Phone Clicks: <strong className="text-sky-800">{phoneClicks}</strong></span>
+                                    </div>
+                                  </div>
+                                );
+                              })()}
 
                               {/* Quick controls including DELIST toggle and delete */}
                               <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-1.5 flex-wrap">
@@ -5649,6 +5947,15 @@ export default function App() {
                     <div className="text-xs text-slate-500 font-mono">
                       Status: <strong className="text-emerald-600">{selectedListingDetail.status || "Active"}</strong>
                     </div>
+                    {!selectedListingDetail.isSample && (
+                      <div className="text-xs text-slate-500 flex items-center justify-end gap-1 font-medium">
+                        <Eye className="w-3.5 h-3.5 text-slate-400" />
+                        <span>
+                          {(selectedListingDetail.viewsCount ?? 0).toLocaleString()}{" "}
+                          {(selectedListingDetail.viewsCount ?? 0) === 1 ? "view" : "views"}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -5730,26 +6037,78 @@ export default function App() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
                       setReportingListing(selectedListingDetail);
                       setIsReportModalOpen(true);
                     }}
                     className="shrink-0 text-red-600 hover:text-red-700 hover:underline font-bold flex items-center gap-1 text-[11px] cursor-pointer"
                   >
-                    <AlertTriangle className="w-3.5 h-3.5" />
+                    <Flag className="w-3.5 h-3.5" />
                     <span>Report Listing</span>
                   </button>
                 </div>
 
-                {/* Primary Action Button */}
-                <div className="pt-2 flex flex-col sm:flex-row gap-3">
+                {/* Primary Action Buttons */}
+                <div className="pt-2 flex flex-col sm:flex-row gap-2.5">
                   <button
                     type="button"
                     onClick={() => setSelectedListingDetail(null)}
-                    className="sm:w-1/3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-3 px-4 rounded-2xl text-xs transition-all text-center cursor-pointer"
+                    className="sm:w-1/4 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-3 px-3 rounded-2xl text-xs transition-all text-center cursor-pointer"
                   >
                     Close
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const roomKey = String(selectedListingDetail.id);
+                      const shareUrl = `${window.location.origin}/?listing=${encodeURIComponent(roomKey)}`;
+                      if (navigator.clipboard?.writeText) {
+                        navigator.clipboard.writeText(shareUrl).catch(() => {});
+                      }
+                      void trackPropertyEvent(selectedListingDetail.id, "share", {
+                        isAdmin: userProfile?.role === "Admin",
+                        isSample: Boolean(selectedListingDetail.isSample),
+                      });
+                      setModalCopiedId(roomKey);
+                      window.setTimeout(() => {
+                        setModalCopiedId((curr) => (curr === roomKey ? null : curr));
+                      }, 2000);
+                    }}
+                    className="sm:w-1/4 bg-slate-100 hover:bg-slate-200 text-[#052659] font-bold py-3 px-3 rounded-2xl text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    {modalCopiedId === String(selectedListingDetail.id) ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Share2 className="w-3.5 h-3.5" />
+                        <span>Share</span>
+                      </>
+                    )}
+                  </button>
+                  {(() => {
+                    const telHref = formatPhoneTelHref(selectedListingDetail.phone);
+                    if (!telHref) return null;
+                    return (
+                      <a
+                        href={telHref}
+                        onClick={() => {
+                          void trackPropertyEvent(selectedListingDetail.id, "phone_click", {
+                            isAdmin: userProfile?.role === "Admin",
+                            isSample: Boolean(selectedListingDetail.isSample),
+                          });
+                        }}
+                        className="sm:w-1/4 bg-[#052659] hover:bg-[#021024] text-white font-bold py-3 px-3 rounded-2xl text-xs transition-all flex items-center justify-center gap-1.5"
+                      >
+                        <Phone className="w-3.5 h-3.5" />
+                        <span>Call</span>
+                      </a>
+                    );
+                  })()}
                   <button
                     type="button"
                     onClick={() => {
@@ -5757,10 +6116,10 @@ export default function App() {
                       setSelectedListingDetail(null);
                       handleContactLandlord(room);
                     }}
-                    className="sm:w-2/3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3.5 px-6 rounded-2xl text-sm shadow-lg shadow-emerald-600/20 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                    className="sm:flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3.5 px-5 rounded-2xl text-sm shadow-lg shadow-emerald-600/20 transition-all flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    <Phone className="w-4 h-4 fill-white/20" />
-                    <span>Inquire with Advertiser via WhatsApp</span>
+                    <WhatsAppIcon className="w-4 h-4" />
+                    <span>WhatsApp</span>
                   </button>
                 </div>
               </div>
@@ -5772,7 +6131,7 @@ export default function App() {
       {/* REPORT SUSPICIOUS LISTING MODAL */}
       <AnimatePresence>
         {isReportModalOpen && reportingListing && (
-          <div className="fixed inset-0 bg-slate-950/75 flex items-center justify-center z-55 p-4 overflow-y-auto">
+          <div className="fixed inset-0 bg-slate-950/75 flex items-center justify-center z-[60] p-4 overflow-y-auto">
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
@@ -6295,7 +6654,7 @@ export default function App() {
       {showFloatingWhatsapp && (
         <a
           id="floating-whatsapp-cta"
-          href={getBunkByWhatsAppUrl("Hi BunkBy! I would like assistance.")}
+          href={getBunkByWhatsAppUrl(BUNKBY_WHATSAPP_WELCOME_MESSAGE)}
           target="_blank"
           rel="noopener noreferrer"
           aria-label="Chat with BunkBy on WhatsApp (+263 78 978 3200)"

@@ -10,8 +10,7 @@ import {
 } from "../_lib/security";
 
 function resolveLandlordRole(landlord: any): "Admin" | "Landlord" {
-  return landlord?.full_name === "Tatenda E. Chikura" ||
-    landlord?.verification_status === "admin"
+  return String(landlord?.verification_status || "").toLowerCase().trim() === "admin"
     ? "Admin"
     : "Landlord";
 }
@@ -170,7 +169,7 @@ export async function onRequestPost({
             isVerified: false,
             status: "pending",
             verification_status: "pending",
-            role: cleanName === "Tatenda E. Chikura" ? "Admin" : "Landlord",
+            role: "Landlord",
           },
         },
         201

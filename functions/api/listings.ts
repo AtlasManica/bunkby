@@ -1,3 +1,5 @@
+import { createD1AnalyticsAdapter, getPublicListingViewCounts } from "../../shared/analytics";
+
 export async function onRequestGet({ env }) {
   try {
     const { results } = await env.DB.prepare(`
@@ -11,8 +13,15 @@ export async function onRequestGet({ env }) {
       ORDER BY listings.created_at DESC
     `).all();
 
-    const mappedListings = results.map((row: any) => ({
-        ...row,
+    const listingIds = (results || [])
+      .map((r: any) => Number(r.id))
+      .filter((id: number) => Number.isInteger(id) && id > 0);
+    const viewCounts = await getPublicListingViewCounts(createD1AnalyticsAdapter(env.DB), listingIds);
+
+    const mappedListings = results.map((row: any) => {
+      const { reports_count: _privateReportsCount, ...publicRow } = row;
+      return {
+        ...publicRow,
         category: row.category || (
           ["Lodge / Guesthouse", "Hotel", "Lodge", "Guesthouse", "Bed & Breakfast"].includes(row.property_type)
             ? "hospitality"
@@ -43,10 +52,12 @@ export async function onRequestGet({ env }) {
         status: row.verification_status,
         createdAt: row.created_at,
         leadsCount: row.leads_count,
+        viewsCount: viewCounts[String(row.id)] || 0,
         isPremium: Boolean(row.is_premium),
         listingTier: row.listing_tier || (row.is_premium ? "paid" : "free"),
         expiryDate: row.expiry_date
-    }));
+      };
+    });
 
     return new Response(JSON.stringify({ listings: mappedListings }), { headers: { "Content-Type": "application/json" } });
   } catch (error) {

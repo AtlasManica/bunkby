@@ -68,6 +68,7 @@ export const OPERATOR_NAME = "Atlas Manica Group";
 export const WHATSAPP_NUMBER_DISPLAY = "+263 78 978 3200";
 export const WHATSAPP_E164 = "263789783200";
 export const WHATSAPP_BASE_URL = `https://wa.me/${WHATSAPP_E164}`;
+export const BUNKBY_WHATSAPP_WELCOME_MESSAGE = "BUNKBY MENU";
 
 export function getWhatsAppLink(message?: string): string {
   if (!message) return WHATSAPP_BASE_URL;
@@ -470,7 +471,7 @@ export function buildHomeSeo(activeListings: any[]): SeoPagePayload {
     <header style="margin-bottom:20px;border-bottom:1px solid #e2e8f0;padding-bottom:14px;">
       <p style="font-size:12px;text-transform:uppercase;color:#FF7A00;font-weight:bold;margin:0 0 6px;">${SITE_NAME} Zimbabwe &middot; Operated by ${OPERATOR_NAME}</p>
       <h1 style="color:#052659;font-size:28px;margin:0 0 8px;">Find Houses, Rooms, Cottages &amp; Stays in Zimbabwe</h1>
-      <p style="font-size:15px;line-height:1.6;margin:0;">BunkBy is an agent-free property and accommodation marketplace across Zimbabwe for rooms, houses, cottages, flats, student accommodation, guesthouses, lodges, and commercial spaces, available on the web and on WhatsApp at <a href="${WHATSAPP_BASE_URL}">${WHATSAPP_NUMBER_DISPLAY}</a> (<a href="/whatsapp" style="color:#15803d;font-weight:bold;">WhatsApp Guide</a>).</p>
+      <p style="font-size:15px;line-height:1.6;margin:0;">BunkBy is an agent-free property and accommodation marketplace across Zimbabwe for rooms, houses, cottages, flats, student accommodation, guesthouses, lodges, and commercial spaces, available on the web and on WhatsApp at <a href="${getWhatsAppLink(BUNKBY_WHATSAPP_WELCOME_MESSAGE)}">${WHATSAPP_NUMBER_DISPLAY}</a> (<a href="/whatsapp" style="color:#15803d;font-weight:bold;">WhatsApp Guide</a>).</p>
     </header>
     ${
       recent.length > 0
@@ -585,7 +586,7 @@ export function buildWhatsAppSeo(): SeoPagePayload {
     <nav aria-label="Breadcrumb" style="font-size:13px;margin-bottom:16px;"><a href="/">BunkBy Home</a> &rsaquo; <span>WhatsApp Property Assistant</span></nav>
     <h1 style="color:#052659;font-size:30px;margin:0 0 12px;">Find and List Accommodation on WhatsApp in Zimbabwe</h1>
     <p style="font-size:15px;line-height:1.6;">BunkBy's official WhatsApp Business assistant (${WHATSAPP_NUMBER_DISPLAY}) lets property seekers find available properties and allows landlords to publish listings directly through WhatsApp without agent commissions.</p>
-    <p style="margin:16px 0;"><a href="${getWhatsAppLink("Hi BunkBy! I would like to find accommodation.")}" style="display:inline-block;background:#15803d;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold;">Chat with BunkBy on WhatsApp (${WHATSAPP_NUMBER_DISPLAY})</a></p>
+    <p style="margin:16px 0;"><a href="${getWhatsAppLink(BUNKBY_WHATSAPP_WELCOME_MESSAGE)}" style="display:inline-block;background:#15803d;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold;">Chat with BunkBy on WhatsApp (${WHATSAPP_NUMBER_DISPLAY})</a></p>
     <section style="margin-top:20px;">
       <h2 style="color:#052659;font-size:20px;">For Property Seekers</h2>
       <ul>

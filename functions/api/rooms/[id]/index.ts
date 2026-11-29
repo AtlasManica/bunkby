@@ -1,4 +1,5 @@
 import { normalizeListingRow, isListingAvailable } from "../../../../shared/seoData";
+import { createD1AnalyticsAdapter, getPublicListingViewCounts } from "../../../../shared/analytics";
 import { getAuthenticatedLandlord, jsonError } from "../../../_lib/security";
 
 export async function onRequestGet({ env, params }: { env: any; params: { id: string } }) {
@@ -47,7 +48,13 @@ export async function onRequestGet({ env, params }: { env: any; params: { id: st
       );
     }
 
-    return new Response(JSON.stringify({ available: true, listing: mapped }), {
+    const numericId = Number(mapped.id);
+    const viewCounts = Number.isInteger(numericId) && numericId > 0
+      ? await getPublicListingViewCounts(createD1AnalyticsAdapter(env.DB), [numericId])
+      : {};
+    const viewsCount = viewCounts[String(mapped.id)] || 0;
+
+    return new Response(JSON.stringify({ available: true, listing: { ...mapped, viewsCount } }), {
       status: 200,
       headers: { "Content-Type": "application/json" },
     });

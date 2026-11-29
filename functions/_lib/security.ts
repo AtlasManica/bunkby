@@ -190,9 +190,8 @@ export async function getAuthenticatedLandlord(
     .first();
 
   if (!landlord) return null;
-  const isAdmin =
-    landlord.verification_status === "admin" ||
-    landlord.full_name === "Tatenda E. Chikura";
+  const verificationStatus = String(landlord.verification_status || "pending").toLowerCase().trim();
+  const isAdmin = verificationStatus === "admin";
 
   return {
     id: Number(landlord.id),

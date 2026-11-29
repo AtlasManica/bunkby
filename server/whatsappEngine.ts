@@ -1,6 +1,16 @@
 import type { Database } from "better-sqlite3";
 import { issueLandlordPinResetCodeSync } from "./pinReset";
 import {
+  AnalyticsDbAdapter,
+  formatWhatsAppPortfolioReport,
+  formatWhatsAppPropertyReport,
+  getLandlordAnalytics,
+  getPublicListingViewCounts,
+  normalizePhoneCandidates,
+  parseWhatsAppAnalyticsCommand,
+  verifyWhatsAppAnalyticsLandlord,
+} from "../shared/analytics";
+import {
   SEARCH_PAGE_SIZE,
   parseIncomingWhatsAppWebhook,
   parseNaturalLanguageQuery,
@@ -17,6 +27,25 @@ import {
   ParsedWhatsAppInput,
   SearchFilters
 } from "./whatsappService";
+
+function createEngineAnalyticsAdapter(sqliteDb: Database): AnalyticsDbAdapter {
+  return {
+    async first<T = any>(sql: string, params: any[] = []): Promise<T | null> {
+      const row = sqliteDb.prepare(sql).get(...params);
+      return (row as T) ?? null;
+    },
+    async all<T = any>(sql: string, params: any[] = []): Promise<T[]> {
+      return (sqliteDb.prepare(sql).all(...params) as T[]) ?? [];
+    },
+    async run(sql: string, params: any[] = []) {
+      const info = sqliteDb.prepare(sql).run(...params);
+      return {
+        changes: typeof info?.changes === "number" ? info.changes : undefined,
+        lastRowId: typeof info?.lastInsertRowid === "number" ? Number(info.lastInsertRowid) : undefined,
+      };
+    },
+  };
+}
 
 export interface BotProcessResult {
   phone: string;
@@ -74,7 +103,8 @@ export async function processWhatsAppMessage(
   db: Database,
   rawBody: any,
   baseUrl: string,
-  metaConfig?: { accessToken?: string; phoneNumberId?: string; businessAccountId?: string }
+  metaConfig?: { accessToken?: string; phoneNumberId?: string; businessAccountId?: string },
+  options?: { strictMetaOnly?: boolean }
 ): Promise<BotProcessResult> {
   const deliveryResults: Array<{
     success: boolean;
@@ -82,7 +112,7 @@ export async function processWhatsAppMessage(
     simulated?: boolean;
     messageId?: string;
   }> = [];
-  const result = await processWhatsAppMessageInternal(db, rawBody, baseUrl, metaConfig, deliveryResults);
+  const result = await processWhatsAppMessageInternal(db, rawBody, baseUrl, metaConfig, deliveryResults, options);
   result.deliveryResults = deliveryResults;
   return result;
 }
@@ -97,16 +127,17 @@ async function processWhatsAppMessageInternal(
     error?: string;
     simulated?: boolean;
     messageId?: string;
-  }> = []
+  }> = [],
+  options?: { strictMetaOnly?: boolean }
 ): Promise<BotProcessResult> {
   ensureChatbotTable(db);
 
-  const input = parseIncomingWhatsAppWebhook(rawBody);
+  const input = parseIncomingWhatsAppWebhook(rawBody, options);
 
   if (!input) {
     return {
       phone: "",
-      action: "IGNORED_EMPTY",
+      action: options?.strictMetaOnly ? "IGNORED_NON_META" : "IGNORED_EMPTY",
       outboundPayloads: []
     };
   }
@@ -259,6 +290,59 @@ async function processWhatsAppMessageInternal(
       phone,
       action: "SESSION_CANCELLED",
       replyText: cancelMsg,
+      outboundPayloads
+    };
+  }
+
+  // =========================================================================
+  // COMMAND: WEBSITE WELCOME ENTRY & MAIN MENU (Preserves active sessions)
+  // =========================================================================
+  const normalizedEntryText = lowerText.replace(/\s+/g, " ").trim();
+  const isWelcomeEntryCommand =
+    buttonPayload === "CMD_MAIN_MENU" ||
+    buttonPayload === "CMD_WELCOME_MENU" ||
+    buttonPayload === "CMD_HELP" ||
+    normalizedEntryText === "bunkby menu" ||
+    normalizedEntryText === "menu" ||
+    normalizedEntryText === "main menu" ||
+    normalizedEntryText === "help" ||
+    normalizedEntryText === "hi bunkby! i would like to find accommodation." ||
+    normalizedEntryText === "hi bunkby! i would like assistance." ||
+    (!session && ["hi", "hello", "hey", "start", "hi bunkby"].includes(normalizedEntryText));
+
+  if (isWelcomeEntryCommand) {
+    const activeSessionNotice = session
+      ? `\n\nℹ️ _You have an active session in progress. Reply with your current step to continue, or send *CANCEL* to start fresh._`
+      : "";
+    const welcomeMsg =
+      `👋 *Welcome to BunkBy!*\n` +
+      `Your direct marketplace for *Hospitality Stays, Commercial Properties & Rentals* with transparent pricing and zero agent fees.\n\n` +
+      `🌍 *What would you like to do today?*\n` +
+      `🔍 *Find Accommodation:* Tap *Search Stays* or send a location (e.g. _"cottage in Avondale under $250"_)\n` +
+      `🏡 *List a Property:* Tap *Post a Listing* or send *LIST*\n` +
+      `📋 *Account & Analytics:* Tap *My Listings* or send *MY STATS*\n` +
+      `🔐 *Account Recovery:* Send *RESET PIN*\n` +
+      `❓ *Help:* Send *HELP* or *CANCEL* anytime` +
+      activeSessionNotice;
+
+    queuePayload(
+      createButtonMessage(
+        phone,
+        welcomeMsg,
+        [
+          { id: "CMD_SEARCH_MENU", title: "🔍 Search Stays" },
+          { id: "CMD_START_LISTING", title: "🏡 Post a Listing" },
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
+        ],
+        "BunkBy Zimbabwe",
+        "Property & Accommodation Marketplace"
+      )
+    );
+    await dispatchAll();
+    return {
+      phone,
+      action: "WELCOME_MENU",
+      replyText: welcomeMsg,
       outboundPayloads
     };
   }
@@ -1454,6 +1538,121 @@ async function processWhatsAppMessageInternal(
   }
 
   // =========================================================================
+  // LANDLORD PROPERTY ANALYTICS (No active session)
+  // =========================================================================
+  const analyticsCmd = !session ? parseWhatsAppAnalyticsCommand(text, buttonPayload) : null;
+  if (analyticsCmd) {
+    const analyticsDb = createEngineAnalyticsAdapter(db);
+    const verified = await verifyWhatsAppAnalyticsLandlord(analyticsDb, phone);
+
+    if (!verified.authorized || !verified.landlordId) {
+      const authMsg =
+        `🔐 *Landlord Verification Required*\n\n` +
+        `Your WhatsApp number (${phone}) is not currently linked to a verified or registered BunkBy landlord account.\n\n` +
+        `To access property analytics on WhatsApp:\n` +
+        `1. Create or log in to your landlord account at https://bunkby.com/ using this exact phone number.\n` +
+        `2. Complete your Security PIN or landlord verification.\n\n` +
+        `Once verified, reply *MY STATS* anytime!`;
+      queuePayload(
+        createButtonMessage(phone, authMsg, [
+          { id: "CMD_START_LISTING", title: "🏡 Post Property" },
+          { id: "CMD_SEARCH_MENU", title: "🔍 Search Stays" },
+        ])
+      );
+      await dispatchAll();
+      return { phone, action: "ANALYTICS_AUTH_REQUIRED", replyText: authMsg, outboundPayloads };
+    }
+
+    if (analyticsCmd.kind === "PROPERTY_HELP") {
+      const helpMsg =
+        `📊 *BunkBy Property Analytics*\n\n` +
+        `To view analytics for a specific listing, reply:\n` +
+        `• *PROPERTY STATS [ID]* (e.g. *PROPERTY STATS 12*)\n\n` +
+        `Or check your overall performance:\n` +
+        `• *MY STATS*\n` +
+        `• *TODAY STATS*\n` +
+        `• *WEEKLY REPORT*\n` +
+        `• *MONTHLY REPORT*`;
+      queuePayload(
+        createButtonMessage(phone, helpMsg, [
+          { id: "CMD_MY_STATS", title: "📊 My Stats" },
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+        ])
+      );
+      await dispatchAll();
+      return { phone, action: "ANALYTICS_HELP", replyText: helpMsg, outboundPayloads };
+    }
+
+    if (analyticsCmd.kind === "PROPERTY") {
+      const result = await getLandlordAnalytics(analyticsDb, {
+        requesterId: verified.landlordId,
+        isAdmin: Boolean(verified.isAdmin),
+        filterListingId: analyticsCmd.listingId,
+      });
+
+      if (result.notFound) {
+        const notFoundMsg = `⚠️ Property #${analyticsCmd.listingId} was not found.\n\nReply *MY LISTINGS* to view your properties and their IDs.`;
+        queuePayload(
+          createButtonMessage(phone, notFoundMsg, [
+            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+            { id: "CMD_MY_STATS", title: "📊 My Stats" },
+          ])
+        );
+        await dispatchAll();
+        return { phone, action: "ANALYTICS_NOT_FOUND", replyText: notFoundMsg, outboundPayloads };
+      }
+
+      if (result.forbidden || result.properties.length === 0) {
+        const forbiddenMsg =
+          `⛔ *Access Denied*\n\n` +
+          `You can only view analytics for properties owned by your verified BunkBy landlord account.\n\n` +
+          `Reply *MY STATS* or *MY LISTINGS* to check your own properties.`;
+        queuePayload(
+          createButtonMessage(phone, forbiddenMsg, [
+            { id: "CMD_MY_STATS", title: "📊 My Stats" },
+            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+          ])
+        );
+        await dispatchAll();
+        return { phone, action: "ANALYTICS_FORBIDDEN", replyText: forbiddenMsg, outboundPayloads };
+      }
+
+      const reportMsg = formatWhatsAppPropertyReport(result.properties[0], "ALL");
+      queuePayload(
+        createButtonMessage(phone, reportMsg, [
+          { id: "CMD_MY_STATS", title: "📊 Portfolio Stats" },
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+        ])
+      );
+      await dispatchAll();
+      return { phone, action: "ANALYTICS_PROPERTY_REPORT", replyText: reportMsg, outboundPayloads };
+    }
+
+    const focus =
+      analyticsCmd.kind === "TODAY"
+        ? "TODAY"
+        : analyticsCmd.kind === "WEEKLY"
+        ? "WEEKLY"
+        : analyticsCmd.kind === "MONTHLY"
+        ? "MONTHLY"
+        : "ALL";
+    const result = await getLandlordAnalytics(analyticsDb, {
+      requesterId: verified.landlordId,
+      isAdmin: Boolean(verified.isAdmin),
+    });
+    const reportMsg = formatWhatsAppPortfolioReport(result, focus);
+    queuePayload(
+      createButtonMessage(phone, reportMsg, [
+        { id: "CMD_TODAY_STATS", title: "📅 Today Stats" },
+        { id: "CMD_WEEKLY_REPORT", title: "📈 Weekly Report" },
+        { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+      ])
+    );
+    await dispatchAll();
+    return { phone, action: `ANALYTICS_${focus}_REPORT`, replyText: reportMsg, outboundPayloads };
+  }
+
+  // =========================================================================
   // MY LISTINGS / DELETE MANAGEMENT (No active session)
   // =========================================================================
   if (
@@ -1514,8 +1713,17 @@ async function processWhatsAppMessageInternal(
       return { phone, action: "DELETE_CONFIRMATION_PROMPT", replyText: confirmPrompt, outboundPayloads };
     }
 
-    const items = db.prepare("SELECT id, title, suburb, price, rent_cycle FROM listings WHERE verification_status != 'Delisted' AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed') AND (landlord_id = ? OR contact_phone = ?) ORDER BY id DESC LIMIT 10")
-      .all(phoneId, phone) as any[];
+    const candidates = normalizePhoneCandidates(phone);
+    const idPlaceholders = candidates.length > 0 ? candidates.map(() => "?").join(", ") : "?";
+    const queryCandidates = candidates.length > 0 ? candidates : [phoneId];
+    const items = db.prepare(
+      `SELECT id, title, suburb, price, rent_cycle FROM listings
+       WHERE verification_status != 'Delisted'
+         AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')
+         AND (landlord_id IN (${idPlaceholders}) OR contact_phone = ? OR contact_phone LIKE ?)
+       ORDER BY id DESC LIMIT 10`
+    ).all(...queryCandidates, phone, `%${phone.replace(/\D/g, "").slice(-9)}%`) as any[];
+
     if (items.length === 0) {
       const emptyMsg = "📋 *You currently have no active listings on BunkBy.*\n\nWould you like to post a property?";
       queuePayload(
@@ -1532,16 +1740,21 @@ async function processWhatsAppMessageInternal(
       return { phone, action: "NO_MY_LISTINGS", replyText: emptyMsg, outboundPayloads };
     }
 
+    const itemIds = items.map((i) => Number(i.id)).filter((id) => Number.isInteger(id) && id > 0);
+    const viewCounts = await getPublicListingViewCounts(createEngineAnalyticsAdapter(db), itemIds);
+
     let listSummary = `📋 *Your Active BunkBy Listings (${items.length}):*\n\n`;
     for (const item of items) {
-      listSummary += `• *#${item.id}*: ${item.title} (${item.suburb}) - $${item.price}/${item.rent_cycle || "Month"}\n`;
+      const views = viewCounts[String(item.id)] || 0;
+      listSummary += `• *#${item.id}*: ${item.title} (${item.suburb}) - $${item.price}/${item.rent_cycle || "Month"} · ${views} views\n`;
     }
-    listSummary += `\nReply *delete [id]* to remove a listing, or tap below:`;
+    listSummary += `\nReply *PROPERTY STATS [ID]* or *MY STATS* for analytics, or *delete [id]* to remove:`;
     queuePayload(
       createButtonMessage(
         phone,
         listSummary,
         [
+          { id: "CMD_MY_STATS", title: "📊 My Stats" },
           { id: `DEL_PROMPT_${items[0].id}`, title: `🗑️ Delete #${items[0].id}` },
           { id: "CMD_START_LISTING", title: "🏡 Add Listing" }
         ]
@@ -1661,9 +1874,15 @@ async function processWhatsAppMessageInternal(
   // =========================================================================
   // DEFAULT / WELCOME MENU
   // =========================================================================
-  const welcomeMsg = `👋 *Welcome to BunkBy!*\n\n` +
-    `Your independent, agent-free platform connecting you directly with verified landlords and hosts for *residential rentals, commercial properties, hospitality stays, and student accommodation* without agency fees.\n\n` +
-    `What would you like to do today?`;
+  const welcomeMsg =
+    `👋 *Welcome to BunkBy!*\n` +
+    `Your direct marketplace for *Hospitality Stays, Commercial Properties & Rentals* with transparent pricing and zero agent fees.\n\n` +
+    `🌍 *What would you like to do today?*\n` +
+    `🔍 *Find Accommodation:* Tap *Search Stays* or send a location (e.g. _"cottage in Avondale under $250"_)\n` +
+    `🏡 *List a Property:* Tap *Post a Listing* or send *LIST*\n` +
+    `📋 *Account & Analytics:* Tap *My Listings* or send *MY STATS*\n` +
+    `🔐 *Account Recovery:* Send *RESET PIN*\n` +
+    `❓ *Help:* Send *HELP* or *CANCEL* anytime`;
 
   queuePayload(
     createButtonMessage(

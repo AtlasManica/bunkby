@@ -28,12 +28,48 @@ import {
   SeoPagePayload,
 } from "./shared/seoData";
 import { injectSeoIntoHtml, isCrawlerUserAgent } from "./shared/seoHtml";
+import {
+  AnalyticsDbAdapter,
+  getLandlordAnalytics,
+  getPublicListingViewCounts,
+  normalizeListingIdParam,
+  recordPropertyEvent,
+} from "./shared/analytics";
+import {
+  resolveMetaAppSecret,
+  verifyMetaWebhookSignature,
+} from "./shared/webhookSecurity";
 
 const app = express();
 const PORT = 3000;
 
-// Body parsing middleware with generous size limit for high-res images
-app.use(express.json({ limit: "50mb" }));
+function isExpressProductionRuntime(): boolean {
+  return (
+    process.env.NODE_ENV === "production" ||
+    process.env.CF_PAGES === "1" ||
+    Boolean(process.argv[1]?.endsWith("server.cjs"))
+  );
+}
+
+function isLoopbackRequest(req: express.Request): boolean {
+  if (req.headers["x-forwarded-for"]) return false;
+  const remote = req.socket?.remoteAddress || req.ip || "";
+  return (
+    remote === "127.0.0.1" ||
+    remote === "::1" ||
+    remote === "::ffff:127.0.0.1"
+  );
+}
+
+// Body parsing middleware with generous size limit for high-res images.
+// Skip POST /api/whatsapp so the webhook verifies X-Hub-Signature-256 on exact raw bytes before JSON parsing.
+const jsonBodyParser = express.json({ limit: "50mb" });
+app.use((req, res, next) => {
+  if (req.method === "POST" && req.path === "/api/whatsapp") {
+    return next();
+  }
+  return jsonBodyParser(req, res, next);
+});
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
 // Initialize SQLite database with auto-recovery from file corruption
@@ -229,6 +265,23 @@ function initDatabase() {
 
       CREATE INDEX IF NOT EXISTS idx_listings_landlord_status
         ON listings(landlord_id, verification_status, id DESC);
+
+      CREATE TABLE IF NOT EXISTS property_view_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        listing_id INTEGER NOT NULL,
+        visitor_id TEXT NOT NULL,
+        event_type TEXT NOT NULL CHECK(event_type IN ('view', 'whatsapp_click', 'phone_click', 'share')),
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_pve_listing_event
+        ON property_view_events(listing_id, event_type, created_at);
+
+      CREATE INDEX IF NOT EXISTS idx_pve_created_at
+        ON property_view_events(created_at);
+
+      CREATE INDEX IF NOT EXISTS idx_pve_visitor
+        ON property_view_events(visitor_id, listing_id, event_type, created_at);
     `);
 
     // Additive upgrade for pre-existing local listing_reports table
@@ -406,15 +459,35 @@ function getAuthenticatedLandlord(req: express.Request): { id: number; name: str
   if (token && typeof token === "string" && token.trim().length >= 8) {
     const landlord = db.prepare("SELECT id, full_name, verification_status FROM landlords WHERE auth_token = ?").get(token.trim()) as any;
     if (landlord) {
+      const verificationStatus = String(landlord.verification_status || "pending").toLowerCase().trim();
       return {
         id: landlord.id,
         name: landlord.full_name,
-        isAdmin: landlord.full_name === "Tatenda E. Chikura" || landlord.verification_status === "admin"
+        isAdmin: verificationStatus === "admin"
       };
     }
   }
 
   return null;
+}
+
+function createSqliteAnalyticsAdapter(sqliteDb: any): AnalyticsDbAdapter {
+  return {
+    async first<T = any>(sql: string, params: any[] = []): Promise<T | null> {
+      const row = sqliteDb.prepare(sql).get(...params);
+      return (row as T) ?? null;
+    },
+    async all<T = any>(sql: string, params: any[] = []): Promise<T[]> {
+      return (sqliteDb.prepare(sql).all(...params) as T[]) ?? [];
+    },
+    async run(sql: string, params: any[] = []) {
+      const info = sqliteDb.prepare(sql).run(...params);
+      return {
+        changes: typeof info?.changes === "number" ? info.changes : undefined,
+        lastRowId: typeof info?.lastInsertRowid === "number" ? Number(info.lastInsertRowid) : undefined,
+      };
+    },
+  };
 }
 
 // REST API Endpoints: Landlord Account & Authentication
@@ -495,7 +568,7 @@ app.post("/api/landlords", (req, res) => {
           phone: String(landlord.id),
           isVerified: landlord.verification_status === "approved" || landlord.verification_status === "verified",
           status: landlord.verification_status,
-          role: (landlord.full_name === "Tatenda E. Chikura" || landlord.verification_status === "admin") ? "Admin" : "Landlord"
+          role: String(landlord.verification_status || "").toLowerCase().trim() === "admin" ? "Admin" : "Landlord"
         }
       });
     } else if (action === "signup") {
@@ -536,7 +609,7 @@ app.post("/api/landlords", (req, res) => {
           phone: String(phoneId),
           isVerified: false,
           status: "pending",
-          role: cleanName === "Tatenda E. Chikura" ? "Admin" : "Landlord"
+          role: "Landlord"
         }
       });
     } else if (action === "recover" || action === "reset_pin") {
@@ -586,7 +659,7 @@ app.post("/api/landlords", (req, res) => {
           phone: String(landlord.id),
           isVerified: landlord.verification_status === "approved" || landlord.verification_status === "verified",
           status: landlord.verification_status,
-          role: (landlord.full_name === "Tatenda E. Chikura" || landlord.verification_status === "admin") ? "Admin" : "Landlord"
+          role: String(landlord.verification_status || "").toLowerCase().trim() === "admin" ? "Admin" : "Landlord"
         }
       });
     } else if (action === "set_pin") {
@@ -616,9 +689,9 @@ app.post("/api/landlords/logout", (req, res) => {
   res.json({ success: true, message: "Logged out successfully" });
 });
 
-app.get("/api/listings", (req, res) => {
+app.get("/api/listings", async (req, res) => {
   try {
-    const listings = db.prepare(`
+    const rawRows = db.prepare(`
       SELECT 
         listings.*, 
         landlords.full_name as landlordName 
@@ -627,8 +700,17 @@ app.get("/api/listings", (req, res) => {
       WHERE listings.verification_status != 'Delisted'
         AND COALESCE(listings.verification_status, 'Active') NOT IN ('Hidden', 'Removed')
       ORDER BY listings.created_at DESC
-    `).all().map((row: any) => ({
-        ...row,
+    `).all() as any[];
+
+    const listingIds = rawRows
+      .map((r) => Number(r.id))
+      .filter((id) => Number.isInteger(id) && id > 0);
+    const viewCounts = await getPublicListingViewCounts(createSqliteAnalyticsAdapter(db), listingIds);
+
+    const listings = rawRows.map((row: any) => {
+      const { reports_count: _privateReportsCount, ...publicRow } = row;
+      return {
+        ...publicRow,
         category: row.category || (
           ["Lodge / Guesthouse", "Hotel", "Lodge", "Guesthouse", "Bed & Breakfast"].includes(row.property_type)
             ? "hospitality"
@@ -659,12 +741,13 @@ app.get("/api/listings", (req, res) => {
         status: row.verification_status,
         createdAt: row.created_at,
         leadsCount: row.leads_count,
+        viewsCount: viewCounts[String(row.id)] || 0,
         isPremium: Boolean(row.is_premium),
         listingTier: row.listing_tier || (row.is_premium ? "paid" : "free"),
         expiryDate: row.expiry_date,
-        isSample: Boolean(row.is_sample),
-        reportsCount: row.reports_count || 0
-    }));
+        isSample: Boolean(row.is_sample)
+      };
+    });
     res.json({ listings });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -1354,7 +1437,7 @@ app.post("/api/admin", (req, res) => {
   }
 });
 
-app.get(["/api/rooms/:id", "/api/listings/:id"], (req, res) => {
+app.get(["/api/rooms/:id", "/api/listings/:id"], async (req, res) => {
   try {
     const id = String(req.params.id || "").trim();
     const row = db.prepare(`
@@ -1389,7 +1472,13 @@ app.get(["/api/rooms/:id", "/api/listings/:id"], (req, res) => {
       });
     }
 
-    return res.json({ available: true, listing: mapped });
+    const numericId = Number(mapped.id);
+    const viewCounts = Number.isInteger(numericId) && numericId > 0
+      ? await getPublicListingViewCounts(createSqliteAnalyticsAdapter(db), [numericId])
+      : {};
+    const viewsCount = viewCounts[String(mapped.id)] || 0;
+
+    return res.json({ available: true, listing: { ...mapped, viewsCount } });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }
@@ -1565,6 +1654,125 @@ app.post("/api/rooms/:id/lead", (req, res) => {
   }
 });
 
+// Property Analytics Tracking & Reporting Routes
+app.post("/api/analytics/events", async (req, res) => {
+  try {
+    const body = req.body || {};
+    let isAdminSession =
+      req.headers["x-bunkby-admin-preview"] === "1" ||
+      Boolean(body?.isAdminPreview);
+
+    if (!isAdminSession) {
+      try {
+        const requester = getAuthenticatedLandlord(req);
+        if (requester?.isAdmin) {
+          isAdminSession = true;
+        }
+      } catch (_) {}
+    }
+
+    const userAgent = String(req.headers["user-agent"] || "");
+    const referer = String(req.headers["referer"] || "");
+    const acceptLang = String(req.headers["accept-language"] || "");
+
+    const result = await recordPropertyEvent(createSqliteAnalyticsAdapter(db), {
+      listingId: body?.listingId ?? body?.listing_id,
+      eventType: body?.eventType ?? body?.event_type,
+      visitorId: body?.visitorId ?? body?.visitor_id,
+      fallbackEntropy: `${userAgent}:${acceptLang}`,
+      userAgent,
+      referer,
+      isAdminPreview: isAdminSession,
+      isAutomated: Boolean(body?.isAutomated),
+    });
+
+    if (result.notFound) {
+      return res.status(404).json({ error: "Listing not found." });
+    }
+    if (
+      result.skippedReason === "invalid_listing_id" ||
+      result.skippedReason === "invalid_event_type"
+    ) {
+      return res.status(400).json({ error: "Valid listingId and supported eventType are required." });
+    }
+
+    return res.json({
+      success: true,
+      recorded: result.recorded,
+      deduplicated: Boolean(result.deduplicated),
+      skippedReason: result.skippedReason || null,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || "Failed to record analytics event." });
+  }
+});
+
+app.get("/api/analytics/landlord", async (req, res) => {
+  try {
+    const requester = getAuthenticatedLandlord(req);
+    if (!requester) {
+      return res.status(401).json({
+        error: "Unauthorized: Please log in with your landlord account to view property analytics.",
+      });
+    }
+
+    const rawListingId = req.query.listingId;
+    let filterListingId: number | null = null;
+    if (rawListingId !== undefined && String(rawListingId).trim() !== "") {
+      filterListingId = normalizeListingIdParam(rawListingId);
+      if (!filterListingId) {
+        return res.status(400).json({ error: "Invalid listingId parameter." });
+      }
+    }
+
+    const analytics = await getLandlordAnalytics(createSqliteAnalyticsAdapter(db), {
+      requesterId: requester.id,
+      isAdmin: requester.isAdmin,
+      filterListingId,
+    });
+
+    if (analytics.notFound) {
+      return res.status(404).json({ error: "Listing not found." });
+    }
+    if (analytics.forbidden) {
+      return res.status(403).json({
+        error: "Forbidden: You do not have permission to view analytics for another landlord's property.",
+      });
+    }
+
+    return res.json({
+      timezone: analytics.timezone,
+      harareDate: analytics.harareDate,
+      summary: analytics.summary,
+      properties: analytics.properties,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || "Failed to load property analytics." });
+  }
+});
+
+app.get("/api/analytics/views", async (req, res) => {
+  try {
+    const rawListingId = req.query.listingId;
+    const adapter = createSqliteAnalyticsAdapter(db);
+    if (rawListingId !== undefined && String(rawListingId).trim() !== "") {
+      const id = normalizeListingIdParam(rawListingId);
+      if (!id) {
+        return res.status(400).json({ error: "Invalid listingId parameter." });
+      }
+      const counts = await getPublicListingViewCounts(adapter, [id]);
+      return res.json({
+        listingId: id,
+        totalViews: counts[String(id)] || 0,
+      });
+    }
+    const counts = await getPublicListingViewCounts(adapter);
+    return res.json({ counts });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || "Failed to load public view counts." });
+  }
+});
+
 // Public endpoint to serve listing photographs to WhatsApp & external clients
 app.get(["/api/listings/:id/photo", "/api/rooms/:id/photo", "/api/listings/:id/photo.jpg", "/api/rooms/:id/photo.jpg"], (req, res) => {
   try {
@@ -1638,7 +1846,7 @@ app.get("/api/whatsapp", (req, res) => {
 
   if (mode === "subscribe") {
     if (expectedToken && token !== expectedToken) {
-      console.warn("[WhatsApp Webhook] Verification token mismatch. Provided:", token);
+      console.warn("[WhatsApp Webhook] Verification token mismatch.");
       return res.status(403).send("Forbidden: verification token mismatch");
     }
     if (challenge) {
@@ -1647,14 +1855,20 @@ app.get("/api/whatsapp", (req, res) => {
     }
   }
 
+  const devEndpoints = !isExpressProductionRuntime()
+    ? {
+        test: "/api/whatsapp/test",
+        chatSimulator: "/api/whatsapp/chat",
+      }
+    : {};
+
   res.json({
     status: "online",
     service: "BunkBy Meta WhatsApp Cloud API Integration",
     metaConfigured: Boolean(process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID),
     endpoints: {
       webhook: "/api/whatsapp",
-      test: "/api/whatsapp/test",
-      chatSimulator: "/api/whatsapp/chat",
+      ...devEndpoints,
       photo: "/api/listings/:id/photo"
     }
   });
@@ -1751,59 +1965,133 @@ app.get("/api/whatsapp/diagnostics", (req, res) => {
 });
 
 // Meta WhatsApp Cloud API Webhook Events (POST)
-app.post("/api/whatsapp", async (req, res) => {
-  // Always acknowledge Meta with 200 OK immediately to avoid webhook timeouts
-  res.status(200).json({ status: "received" });
+app.post(
+  "/api/whatsapp",
+  express.raw({ type: () => true, limit: "50mb" }),
+  async (req, res) => {
+    const isProd = isExpressProductionRuntime();
+    const appSecret = resolveMetaAppSecret(process.env);
+    const signatureHeader = req.get("x-hub-signature-256") || "";
+    const rawBuffer = Buffer.isBuffer(req.body)
+      ? req.body
+      : Buffer.from(typeof req.body === "string" ? req.body : "");
 
-  const eventTimestamp = new Date().toISOString();
-  const field = req.body?.entry?.[0]?.changes?.[0]?.field || "unknown";
+    const allowUnsignedLocalDev =
+      !isProd &&
+      process.env.WHATSAPP_ALLOW_UNSIGNED_DEV === "true" &&
+      isLoopbackRequest(req) &&
+      !signatureHeader;
 
-  try {
-    const changeVal = req.body?.entry?.[0]?.changes?.[0]?.value;
-    const msg = changeVal?.messages?.[0];
-    const contact = changeVal?.contacts?.[0];
-    const rawSender = msg?.from || contact?.wa_id || "";
-    const sanitizedSender = rawSender ? `${rawSender.slice(0, 4)}***${rawSender.slice(-3)}` : "unknown";
-    const textPreview = msg?.text?.body || msg?.interactive?.button_reply?.title || msg?.interactive?.list_reply?.title || msg?.type || "";
+    if (!allowUnsignedLocalDev) {
+      if (!appSecret) {
+        return res.status(500).json({
+          success: false,
+          error: "Webhook signature verification is not configured.",
+        });
+      }
 
-    console.log(`[WhatsApp Webhook Received] Incoming event (Field: ${field}, Sender: ${sanitizedSender})`);
+      const isSignatureValid = await verifyMetaWebhookSignature(
+        rawBuffer,
+        signatureHeader,
+        appSecret
+      );
+      if (!isSignatureValid) {
+        return res.status(401).json({
+          success: false,
+          error: "Invalid or missing webhook signature.",
+        });
+      }
+    }
 
-    const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get("host")}`;
-    const metaConfig = {
-      accessToken: process.env.WHATSAPP_ACCESS_TOKEN,
-      phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID,
-      businessAccountId: process.env.WHATSAPP_BUSINESS_ACCOUNT_ID
-    };
+    let parsedBody: any;
+    try {
+      parsedBody = JSON.parse(rawBuffer.toString("utf8"));
+    } catch {
+      return res.status(400).json({ success: false, error: "Invalid JSON body" });
+    }
 
-    const result = await processWhatsAppMessage(db, req.body, baseUrl, metaConfig);
-    console.log(`[WhatsApp Webhook Processed] Event processing complete. Action: ${result.action}`);
+    if (!Array.isArray(parsedBody?.entry)) {
+      return res.status(400).json({
+        success: false,
+        error: "Only Meta Cloud API webhook payloads are accepted on this endpoint.",
+      });
+    }
 
-    recordWhatsAppDiagnostic({
-      timestamp: eventTimestamp,
-      field,
-      sender: sanitizedSender,
-      senderName: contact?.profile?.name || "WhatsApp User",
-      incomingTextPreview: typeof textPreview === "string" ? textPreview.slice(0, 60) : "",
-      messageType: msg?.type || (changeVal?.statuses ? "status_receipt" : "unknown"),
-      actionTaken: result.action,
-      outboundCount: result.outboundPayloads?.length || 0,
-      outboundDelivery: result.deliveryResults || [],
-      status: "processed"
-    });
-  } catch (err: any) {
-    console.error("[WhatsApp Webhook Error]:", err.message || err);
-    recordWhatsAppDiagnostic({
-      timestamp: eventTimestamp,
-      field,
-      status: "error",
-      error: err.message || String(err)
-    });
+    // Acknowledge Meta with 200 OK only after signature verification and payload validation
+    res.status(200).json({ status: "received" });
+
+    const eventTimestamp = new Date().toISOString();
+    const field = parsedBody?.entry?.[0]?.changes?.[0]?.field || "unknown";
+
+    try {
+      const changeVal = parsedBody?.entry?.[0]?.changes?.[0]?.value;
+      const msg = changeVal?.messages?.[0];
+      const contact = changeVal?.contacts?.[0];
+      const rawSender = msg?.from || contact?.wa_id || "";
+      const sanitizedSender = rawSender ? `${rawSender.slice(0, 4)}***${rawSender.slice(-3)}` : "unknown";
+      const textPreview = msg?.text?.body || msg?.interactive?.button_reply?.title || msg?.interactive?.list_reply?.title || msg?.type || "";
+
+      console.log(`[WhatsApp Webhook Received] Incoming event (Field: ${field}, Sender: ${sanitizedSender})`);
+
+      const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get("host")}`;
+      const metaConfig = {
+        accessToken: process.env.WHATSAPP_ACCESS_TOKEN,
+        phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID,
+        businessAccountId: process.env.WHATSAPP_BUSINESS_ACCOUNT_ID
+      };
+
+      const result = await processWhatsAppMessage(db, parsedBody, baseUrl, metaConfig, {
+        strictMetaOnly: true,
+      });
+      console.log(`[WhatsApp Webhook Processed] Event processing complete. Action: ${result.action}`);
+
+      recordWhatsAppDiagnostic({
+        timestamp: eventTimestamp,
+        field,
+        sender: sanitizedSender,
+        senderName: contact?.profile?.name || "WhatsApp User",
+        incomingTextPreview: typeof textPreview === "string" ? textPreview.slice(0, 60) : "",
+        messageType: msg?.type || (changeVal?.statuses ? "status_receipt" : "unknown"),
+        actionTaken: result.action,
+        outboundCount: result.outboundPayloads?.length || 0,
+        outboundDelivery: result.deliveryResults || [],
+        status: "processed"
+      });
+    } catch (err: any) {
+      console.error("[WhatsApp Webhook Error]:", err.message || err);
+      recordWhatsAppDiagnostic({
+        timestamp: eventTimestamp,
+        field,
+        status: "error",
+        error: err.message || String(err)
+      });
+    }
   }
-});
+);
 
-// Safe Test & Development Endpoint for WhatsApp messages
-// Allows testing search, state machine, and payload generation without calling Meta
+function requireLocalWhatsAppDevMode(req: express.Request, res: express.Response): boolean {
+  if (isExpressProductionRuntime()) {
+    res.status(403).json({
+      success: false,
+      error: "WhatsApp test endpoints are disabled in production.",
+    });
+    return false;
+  }
+  const devEnabled = isLoopbackRequest(req) || process.env.WHATSAPP_DEV_TEST_MODE === "true";
+  if (!devEnabled) {
+    res.status(403).json({
+      success: false,
+      error: "WhatsApp test endpoints are restricted to local development.",
+    });
+    return false;
+  }
+  return true;
+}
+
+// Development-only Test & Simulator Endpoint for WhatsApp messages
+// Strictly disabled in production so external callers cannot spoof landlord phones
 app.post("/api/whatsapp/test", async (req, res) => {
+  if (!requireLocalWhatsAppDevMode(req, res)) return;
   try {
     const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get("host")}`;
     const metaConfig = {
@@ -1812,7 +2100,9 @@ app.post("/api/whatsapp/test", async (req, res) => {
       businessAccountId: process.env.WHATSAPP_BUSINESS_ACCOUNT_ID
     };
 
-    const result = await processWhatsAppMessage(db, req.body, baseUrl, metaConfig);
+    const result = await processWhatsAppMessage(db, req.body, baseUrl, metaConfig, {
+      strictMetaOnly: false,
+    });
     res.json({
       success: true,
       result
@@ -1822,8 +2112,9 @@ app.post("/api/whatsapp/test", async (req, res) => {
   }
 });
 
-// In-app WhatsApp Simulator Endpoint (Used by web UI WhatsApp Tab)
+// Development-only In-app WhatsApp Simulator Endpoint
 app.post("/api/whatsapp/chat", async (req, res) => {
+  if (!requireLocalWhatsAppDevMode(req, res)) return;
   try {
     const { message, phone = "263771122334" } = req.body;
     const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get("host")}`;

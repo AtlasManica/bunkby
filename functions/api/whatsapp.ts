@@ -11,6 +11,19 @@
  */
 
 import { issueLandlordPinResetCode } from "../_lib/security";
+import {
+  resolveMetaAppSecret,
+  verifyMetaWebhookSignature,
+} from "../../shared/webhookSecurity";
+import {
+  createD1AnalyticsAdapter,
+  formatWhatsAppPortfolioReport,
+  formatWhatsAppPropertyReport,
+  getLandlordAnalytics,
+  getPublicListingViewCounts,
+  parseWhatsAppAnalyticsCommand,
+  verifyWhatsAppAnalyticsLandlord,
+} from "../../shared/analytics";
 
 const SEARCH_PAGE_SIZE = 5;
 
@@ -20,6 +33,8 @@ interface Env {
   WHATSAPP_VERIFY_TOKEN?: string;
   WHATSAPP_PHONE_NUMBER_ID?: string;
   WHATSAPP_BUSINESS_ACCOUNT_ID?: string;
+  WHATSAPP_APP_SECRET?: string;
+  META_APP_SECRET?: string;
 }
 
 interface ParsedMessage {
@@ -1346,23 +1361,7 @@ function parseIncomingWebhook(body: any): ParsedMessage | null {
     };
   }
 
-  // 2. Direct / Test JSON format ({ phone: "...", text: "..." })
-  if (body.phone || body.from) {
-    const rawPhone = (body.phone || body.from || "").replace(/^whatsapp:/i, "").trim();
-    const rawText = (body.text || body.message || "").trim();
-    return {
-      phone: rawPhone,
-      text: rawText,
-      messageId: body.messageId || "simulated_id",
-      name: body.name || "Test User",
-      isStatusUpdate: false,
-      type: body.type || (body.mediaId ? "image" : "text"),
-      buttonPayload: body.buttonPayload,
-      mediaId: body.mediaId,
-      mimeType: body.mimeType
-    };
-  }
-
+  // Only verified Meta Cloud API webhook payloads (`body.entry`) are accepted in production
   return null;
 }
 
@@ -1407,8 +1406,6 @@ function summarizePayloadStructure(body: any): string {
         }
       }
     }
-  } else if (body.phone || body.from) {
-    parts.push("direct_test_format");
   }
 
   return parts.join(" | ").slice(0, 200);
@@ -1418,9 +1415,35 @@ function summarizePayloadStructure(body: any): string {
  * Main POST Webhook Handler
  */
 export async function onRequestPost({ request, env }: { request: Request; env: Env }) {
+  const appSecret = resolveMetaAppSecret(env as unknown as Record<string, unknown>);
+  if (!appSecret) {
+    return jsonResponse(
+      { success: false, error: "Webhook signature verification is not configured." },
+      500
+    );
+  }
+
+  const rawBytes = new Uint8Array(await request.arrayBuffer());
+  const signatureHeader =
+    request.headers.get("X-Hub-Signature-256") ||
+    request.headers.get("x-hub-signature-256");
+
+  const isSignatureValid = await verifyMetaWebhookSignature(
+    rawBytes,
+    signatureHeader,
+    appSecret
+  );
+  if (!isSignatureValid) {
+    return jsonResponse(
+      { success: false, error: "Invalid or missing webhook signature." },
+      401
+    );
+  }
+
   let body: any;
   try {
-    body = await request.json();
+    const rawText = new TextDecoder().decode(rawBytes);
+    body = JSON.parse(rawText);
   } catch {
     return jsonResponse({ success: false, error: "Invalid JSON body" }, 400);
   }
@@ -1822,6 +1845,46 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
         { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
       ];
       actionTaken = "SESSION_CANCELLED";
+    }
+
+    // -------------------------------------------------------------
+    // PRIORITY 1.5: WEBSITE WELCOME ENTRY & MAIN MENU COMMAND
+    // Runs BEFORE active session & property search so website visitors
+    // always see the main BunkBy welcome menu and active sessions stay intact.
+    // -------------------------------------------------------------
+    else if (
+      buttonPayload === "CMD_MAIN_MENU" ||
+      buttonPayload === "CMD_WELCOME_MENU" ||
+      buttonPayload === "CMD_HELP" ||
+      [
+        "bunkby menu",
+        "menu",
+        "main menu",
+        "help",
+        "hi bunkby! i would like to find accommodation.",
+        "hi bunkby! i would like assistance.",
+      ].includes(lowerText.replace(/\s+/g, " ").trim()) ||
+      (!session && ["hi", "hello", "hey", "start", "hi bunkby"].includes(lowerText.replace(/\s+/g, " ").trim()))
+    ) {
+      const activeSessionNotice = session
+        ? `\n\nℹ️ _You have an active session in progress. Reply with your current step to continue, or send *CANCEL* to start fresh._`
+        : "";
+      replyText =
+        `👋 *Welcome to BunkBy!*\n` +
+        `Your direct marketplace for *Hospitality Stays, Commercial Properties & Rentals* with transparent pricing and zero agent fees.\n\n` +
+        `🌍 *What would you like to do today?*\n` +
+        `🔍 *Find Accommodation:* Tap *Search Stays* or send a location (e.g. _"cottage in Avondale under $250"_)\n` +
+        `🏡 *List a Property:* Tap *Post Property* or send *LIST*\n` +
+        `📋 *Account & Analytics:* Tap *My Listings* or send *MY STATS*\n` +
+        `🔐 *Account Recovery:* Send *RESET PIN*\n` +
+        `❓ *Help:* Send *HELP* or *CANCEL* anytime` +
+        activeSessionNotice;
+      actionTaken = "WELCOME_MENU";
+      buttonsToSend = [
+        { id: "CMD_SEARCH", title: "🔍 Search Stays" },
+        { id: "CMD_LIST", title: "🏡 Post Property" },
+        { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
+      ];
     }
 
     // -------------------------------------------------------------
@@ -3159,6 +3222,98 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     }
 
     // -------------------------------------------------------------
+    // PRIORITY 3.5: LANDLORD PROPERTY ANALYTICS COMMANDS (No Active Session)
+    // Supports: MY STATS, TODAY STATS, WEEKLY REPORT, MONTHLY REPORT, PROPERTY STATS [ID]
+    // -------------------------------------------------------------
+    else if (parseWhatsAppAnalyticsCommand(text, buttonPayload)) {
+      const analyticsCmd = parseWhatsAppAnalyticsCommand(text, buttonPayload)!;
+      const analyticsDb = createD1AnalyticsAdapter(env.DB);
+      const verified = await verifyWhatsAppAnalyticsLandlord(analyticsDb, phone);
+
+      if (!verified.authorized || !verified.landlordId) {
+        replyText =
+          `🔐 *Landlord Verification Required*\n\n` +
+          `Your WhatsApp number (${phone}) is not currently linked to a verified or registered BunkBy landlord account.\n\n` +
+          `To access property analytics on WhatsApp:\n` +
+          `1. Create or log in to your landlord account at https://bunkby.com/ using this exact phone number.\n` +
+          `2. Complete your Security PIN or landlord verification.\n\n` +
+          `Once verified, reply *MY STATS* anytime!`;
+        buttonsToSend = [
+          { id: "CMD_LIST", title: "🏡 Post Property" },
+          { id: "CMD_SEARCH", title: "🔍 Search Stays" }
+        ];
+        actionTaken = "ANALYTICS_AUTH_REQUIRED";
+      } else if (analyticsCmd.kind === "PROPERTY_HELP") {
+        replyText =
+          `📊 *BunkBy Property Analytics*\n\n` +
+          `To view analytics for a specific listing, reply:\n` +
+          `• *PROPERTY STATS [ID]* (e.g. *PROPERTY STATS 12*)\n\n` +
+          `Or check your overall performance:\n` +
+          `• *MY STATS*\n` +
+          `• *TODAY STATS*\n` +
+          `• *WEEKLY REPORT*\n` +
+          `• *MONTHLY REPORT*`;
+        buttonsToSend = [
+          { id: "CMD_MY_STATS", title: "📊 My Stats" },
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
+        ];
+        actionTaken = "ANALYTICS_HELP";
+      } else if (analyticsCmd.kind === "PROPERTY") {
+        const result = await getLandlordAnalytics(analyticsDb, {
+          requesterId: verified.landlordId,
+          isAdmin: Boolean(verified.isAdmin),
+          filterListingId: analyticsCmd.listingId,
+        });
+
+        if (result.notFound) {
+          replyText = `⚠️ Property #${analyticsCmd.listingId} was not found.\n\nReply *MY LISTINGS* to view your properties and their IDs.`;
+          buttonsToSend = [
+            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+            { id: "CMD_MY_STATS", title: "📊 My Stats" }
+          ];
+          actionTaken = "ANALYTICS_NOT_FOUND";
+        } else if (result.forbidden || result.properties.length === 0) {
+          replyText =
+            `⛔ *Access Denied*\n\n` +
+            `You can only view analytics for properties owned by your verified BunkBy landlord account.\n\n` +
+            `Reply *MY STATS* or *MY LISTINGS* to check your own properties.`;
+          buttonsToSend = [
+            { id: "CMD_MY_STATS", title: "📊 My Stats" },
+            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
+          ];
+          actionTaken = "ANALYTICS_FORBIDDEN";
+        } else {
+          replyText = formatWhatsAppPropertyReport(result.properties[0], "ALL");
+          buttonsToSend = [
+            { id: "CMD_MY_STATS", title: "📊 Portfolio Stats" },
+            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
+          ];
+          actionTaken = "ANALYTICS_PROPERTY_REPORT";
+        }
+      } else {
+        const focus =
+          analyticsCmd.kind === "TODAY"
+            ? "TODAY"
+            : analyticsCmd.kind === "WEEKLY"
+            ? "WEEKLY"
+            : analyticsCmd.kind === "MONTHLY"
+            ? "MONTHLY"
+            : "ALL";
+        const result = await getLandlordAnalytics(analyticsDb, {
+          requesterId: verified.landlordId,
+          isAdmin: Boolean(verified.isAdmin),
+        });
+        replyText = formatWhatsAppPortfolioReport(result, focus);
+        buttonsToSend = [
+          { id: "CMD_TODAY_STATS", title: "📅 Today Stats" },
+          { id: "CMD_WEEKLY_REPORT", title: "📈 Weekly Report" },
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
+        ];
+        actionTaken = `ANALYTICS_${focus}_REPORT`;
+      }
+    }
+
+    // -------------------------------------------------------------
     // PRIORITY 4: LANDLORD DELETE & MANAGE LISTINGS
     // -------------------------------------------------------------
     else if (
@@ -3239,6 +3394,12 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
         `).bind(phoneId, phone, `%${phone.slice(-9)}%`).all();
 
         const items = myProperties?.results || [];
+        const itemIds = (items as any[])
+          .map((i) => Number(i.id))
+          .filter((id) => Number.isInteger(id) && id > 0);
+        const viewCounts = itemIds.length > 0
+          ? await getPublicListingViewCounts(createD1AnalyticsAdapter(env.DB), itemIds)
+          : {};
 
         if (items.length === 0) {
           replyText = `📋 *You currently have no active listings on BunkBy.*\n\nWould you like to list a property?`;
@@ -3249,12 +3410,15 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
           actionTaken = "NO_MY_LISTINGS";
         } else if (items.length === 1) {
           const single = items[0] as any;
+          const views = viewCounts[String(single.id)] || 0;
           replyText = `📋 *Your Active BunkBy Listing:*\n\n` +
             `• *#${single.id}:* ${single.title}\n` +
             `• *Location:* ${single.suburb}\n` +
-            `• *Rate:* $${single.price}/${single.rent_cycle || "month"}\n\n` +
-            `To delete this listing, tap *Delete Listing* below:`;
+            `• *Rate:* $${single.price}/${single.rent_cycle || "month"}\n` +
+            `• *Views:* ${views}\n\n` +
+            `Reply *PROPERTY STATS ${single.id}* for full analytics, or *delete ${single.id}* to remove:`;
           buttonsToSend = [
+            { id: `CMD_PROPERTY_STATS_${single.id}`, title: "📊 Property Stats" },
             { id: `DEL_PROMPT_${single.id}`, title: `🗑️ Delete #${single.id}` },
             { id: "CMD_LIST", title: "🏡 Add Another" }
           ];
@@ -3262,14 +3426,16 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
         } else {
           let listSummary = `📋 *Your Active BunkBy Listings (${items.length}):*\n\n`;
           for (const item of items as any[]) {
-            listSummary += `• *#${item.id}*: ${item.title} (${item.suburb}) - $${item.price}\n  _Reply *delete ${item.id}* to remove_\n\n`;
+            const views = viewCounts[String(item.id)] || 0;
+            listSummary += `• *#${item.id}*: ${item.title} (${item.suburb}) - $${item.price} · ${views} views\n  _Reply *PROPERTY STATS ${item.id}* or *delete ${item.id}*_\n\n`;
           }
-          listSummary += `Tap a quick delete button below, or reply *delete [id]*:`;
+          listSummary += `Reply *MY STATS* for your portfolio analytics, or tap below:`;
           replyText = listSummary;
 
-          // Provide quick delete button for the most recent listing
+          // Provide quick analytics & delete buttons
           const firstItem = items[0] as any;
           buttonsToSend = [
+            { id: "CMD_MY_STATS", title: "📊 My Stats" },
             { id: `DEL_PROMPT_${firstItem.id}`, title: `🗑️ Delete #${firstItem.id}` },
             { id: "CMD_LIST", title: "🏡 Add Listing" }
           ];
@@ -3770,7 +3936,15 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     // DEFAULT GREETING / WELCOME MENU
     // -------------------------------------------------------------
     else {
-      replyText = `👋 *Welcome to BunkBy!*\nYour direct marketplace for *Hospitality Stays, Commercial Properties & Rentals* with transparent pricing and zero agent fees.\n\n🌍 *What are you looking for today?*\n🏨 *Lodges & Hotels* (e.g. *Victoria Falls*, *Nyanga*, *Harare*)\n🏢 *Commercial Spaces* (Shops, Offices, Warehouses, Market Tables)\n🏠 *Residential Rentals* (Rooms, Cottages, Flats)\n🎓 *Student Hostels* (Near Universities)\n\n🔍 Tap *Search Stays* or send any location\n🏡 Tap *Post Property* to list free\n📋 Tap *My Listings* to manage or delete`;
+      replyText =
+        `👋 *Welcome to BunkBy!*\n` +
+        `Your direct marketplace for *Hospitality Stays, Commercial Properties & Rentals* with transparent pricing and zero agent fees.\n\n` +
+        `🌍 *What would you like to do today?*\n` +
+        `🔍 *Find Accommodation:* Tap *Search Stays* or send a location (e.g. _"cottage in Avondale under $250"_)\n` +
+        `🏡 *List a Property:* Tap *Post Property* or send *LIST*\n` +
+        `📋 *Account & Analytics:* Tap *My Listings* or send *MY STATS*\n` +
+        `🔐 *Account Recovery:* Send *RESET PIN*\n` +
+        `❓ *Help:* Send *HELP* or *CANCEL* anytime`;
       actionTaken = "WELCOME_MENU";
       buttonsToSend = [
         { id: "CMD_SEARCH", title: "🔍 Search Stays" },
