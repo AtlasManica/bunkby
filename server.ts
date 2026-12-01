@@ -27,6 +27,18 @@ import {
   isListingAvailable,
   SeoPagePayload,
 } from "./shared/seoData";
+import {
+  compareListingsNewest,
+  isPublicListingEligible,
+  publicActiveListingSqlWhere,
+} from "./shared/listingSearch";
+import {
+  ALLOWED_LANDLORD_VERIFICATION_STATUSES,
+  isModerationLockedStatus,
+  resolveListingCategory,
+  resolveToggleStatusTarget,
+  validateListingStatusTransition,
+} from "./shared/listingStatus";
 import { injectSeoIntoHtml, isCrawlerUserAgent } from "./shared/seoHtml";
 import {
   AnalyticsDbAdapter,
@@ -36,12 +48,32 @@ import {
   recordPropertyEvent,
 } from "./shared/analytics";
 import {
+  SharedDbAdapter,
+  createLandlordSession,
+  ensureLandlordSessionsTable,
+  findLandlordByPhone,
+  getLandlordPhoneIdCandidates,
+  hashPinPbkdf2,
+  needsPinHashUpgrade,
+  normalizeCanonicalWhatsAppPhone,
+  revokeAllLandlordSessions,
+  revokeLandlordSessionByToken,
+  validateLandlordSessionByToken,
+  verifyPinCrossRuntime,
+} from "./shared/auth";
+import {
+  ensureWhatsAppContactsTable,
+  linkWhatsAppContactToLandlord,
+  redactDiagnosticText,
+} from "./shared/whatsappContacts";
+import { ensureListingReportsSourceColumn } from "./shared/whatsappReports";
+import {
   resolveMetaAppSecret,
   verifyMetaWebhookSignature,
 } from "./shared/webhookSecurity";
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3000);
 
 function isExpressProductionRuntime(): boolean {
   return (
@@ -74,7 +106,9 @@ app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
 // Initialize SQLite database with auto-recovery from file corruption
 function initDatabase() {
-  const dbPath = path.join(process.cwd(), "bunkby.db");
+  const dbPath = process.env.BUNKBY_SQLITE_PATH
+    ? path.resolve(process.env.BUNKBY_SQLITE_PATH)
+    : path.join(process.cwd(), "bunkby.db");
   let instance: any;
 
   try {
@@ -212,6 +246,7 @@ function initDatabase() {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
         field TEXT,
+        message_id TEXT,
         sender TEXT,
         sender_name TEXT,
         incoming_preview TEXT,
@@ -221,6 +256,57 @@ function initDatabase() {
         outbound_delivery TEXT,
         status TEXT,
         error TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS whatsapp_contacts (
+        phone_number TEXT PRIMARY KEY,
+        profile_name TEXT,
+        first_seen_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        last_seen_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        last_interaction_type TEXT,
+        interaction_count INTEGER NOT NULL DEFAULT 1,
+        source TEXT NOT NULL DEFAULT 'whatsapp',
+        landlord_id INTEGER REFERENCES landlords(id) ON DELETE SET NULL,
+        marketing_consent INTEGER NOT NULL DEFAULT 0 CHECK (marketing_consent IN (0, 1)),
+        marketing_consent_status TEXT NOT NULL DEFAULT 'not_asked'
+          CHECK (marketing_consent_status IN ('not_asked', 'opted_in', 'opted_out')),
+        marketing_consent_updated_at DATETIME,
+        marketing_consent_source TEXT,
+        wa_session_cipher TEXT,
+        recent_dispatched_ids TEXT,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS whatsapp_outbound_dispatches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        meta_message_id TEXT UNIQUE,
+        recipient_phone TEXT NOT NULL,
+        visitor_id TEXT NOT NULL,
+        listing_id INTEGER NOT NULL,
+        item_type TEXT NOT NULL DEFAULT 'listing_card',
+        delivery_status TEXT NOT NULL DEFAULT 'pending'
+          CHECK (delivery_status IN ('pending', 'sent', 'delivered', 'read', 'failed')),
+        accepted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        delivered_at DATETIME,
+        read_at DATETIME,
+        failed_at DATETIME,
+        error_detail TEXT,
+        impression_recorded INTEGER NOT NULL DEFAULT 0,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS landlord_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        landlord_id INTEGER NOT NULL REFERENCES landlords(id) ON DELETE CASCADE,
+        session_token_hash TEXT NOT NULL UNIQUE,
+        session_type TEXT NOT NULL CHECK (session_type IN ('web', 'whatsapp')),
+        whatsapp_phone TEXT,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        last_activity_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        expires_at DATETIME NOT NULL,
+        revoked_at DATETIME
       );
 
       CREATE TABLE IF NOT EXISTS whatsapp_search_state (
@@ -284,7 +370,7 @@ function initDatabase() {
         ON property_view_events(visitor_id, listing_id, event_type, created_at);
     `);
 
-    // Additive upgrade for pre-existing local listing_reports table
+    // Additive upgrade for pre-existing local listing_reports & analytics/whatsapp tables
     const reportCols = (instance.prepare("PRAGMA table_info(listing_reports)").all() as any[]).map(c => c.name);
     if (reportCols.length > 0) {
       if (!reportCols.includes("reporter_token_hash")) {
@@ -311,6 +397,49 @@ function initDatabase() {
       if (!reportCols.includes("moderation_notes")) {
         instance.exec("ALTER TABLE listing_reports ADD COLUMN moderation_notes TEXT");
       }
+      if (!reportCols.includes("source")) {
+        instance.exec("ALTER TABLE listing_reports ADD COLUMN source TEXT NOT NULL DEFAULT 'website'");
+      }
+    }
+
+    const pveCols = (instance.prepare("PRAGMA table_info(property_view_events)").all() as any[]).map(c => c.name);
+    if (pveCols.length > 0 && !pveCols.includes("source")) {
+      instance.exec("ALTER TABLE property_view_events ADD COLUMN source TEXT NOT NULL DEFAULT 'website'");
+    }
+
+    const diagCols = (instance.prepare("PRAGMA table_info(whatsapp_diagnostic_events)").all() as any[]).map(c => c.name);
+    if (diagCols.length > 0 && !diagCols.includes("message_id")) {
+      instance.exec("ALTER TABLE whatsapp_diagnostic_events ADD COLUMN message_id TEXT");
+    }
+
+    const waContactCols = (instance.prepare("PRAGMA table_info(whatsapp_contacts)").all() as any[]).map(c => c.name);
+    if (waContactCols.length > 0) {
+      if (!waContactCols.includes("marketing_consent_updated_at")) {
+        instance.exec("ALTER TABLE whatsapp_contacts ADD COLUMN marketing_consent_updated_at DATETIME");
+      }
+      if (!waContactCols.includes("marketing_consent_source")) {
+        instance.exec("ALTER TABLE whatsapp_contacts ADD COLUMN marketing_consent_source TEXT");
+      }
+      if (!waContactCols.includes("wa_session_cipher")) {
+        instance.exec("ALTER TABLE whatsapp_contacts ADD COLUMN wa_session_cipher TEXT");
+      }
+      if (!waContactCols.includes("recent_dispatched_ids")) {
+        instance.exec("ALTER TABLE whatsapp_contacts ADD COLUMN recent_dispatched_ids TEXT");
+      }
+      if (waContactCols.includes("marketing_consent_at")) {
+        instance.exec(`
+          UPDATE whatsapp_contacts
+          SET marketing_consent_updated_at = COALESCE(marketing_consent_updated_at, marketing_consent_at)
+          WHERE marketing_consent_at IS NOT NULL
+        `);
+      }
+      if (waContactCols.includes("last_dispatched_listings")) {
+        instance.exec(`
+          UPDATE whatsapp_contacts
+          SET recent_dispatched_ids = COALESCE(recent_dispatched_ids, last_dispatched_listings)
+          WHERE last_dispatched_listings IS NOT NULL
+        `);
+      }
     }
 
     instance.exec(`
@@ -326,6 +455,31 @@ function initDatabase() {
       CREATE INDEX IF NOT EXISTS idx_listing_reports_ip_expires
         ON listing_reports(ip_hash_expires_at)
         WHERE ip_hash IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_listing_reports_source_created
+        ON listing_reports(source, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_pve_listing_event_source
+        ON property_view_events(listing_id, event_type, source, created_at);
+      CREATE INDEX IF NOT EXISTS idx_pve_source_created_at
+        ON property_view_events(source, created_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_wa_diag_message_id
+        ON whatsapp_diagnostic_events(message_id)
+        WHERE message_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_contacts_last_seen
+        ON whatsapp_contacts(last_seen_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_contacts_consent
+        ON whatsapp_contacts(marketing_consent_status);
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_contacts_landlord
+        ON whatsapp_contacts(landlord_id);
+      CREATE INDEX IF NOT EXISTS idx_wa_dispatches_listing_status_created
+        ON whatsapp_outbound_dispatches(listing_id, delivery_status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_wa_dispatches_recipient_created
+        ON whatsapp_outbound_dispatches(recipient_phone, created_at);
+      CREATE INDEX IF NOT EXISTS idx_landlord_sessions_landlord_active
+        ON landlord_sessions(landlord_id, session_type, revoked_at, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_landlord_sessions_expires
+        ON landlord_sessions(expires_at);
+      CREATE INDEX IF NOT EXISTS idx_landlord_sessions_wa_phone
+        ON landlord_sessions(whatsapp_phone, session_type, revoked_at);
       CREATE INDEX IF NOT EXISTS idx_moderation_actions_listing_created
         ON listing_moderation_actions(listing_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_moderation_actions_report_created
@@ -385,40 +539,6 @@ app.post("/api/upload-hero-image", (req, res) => {
   }
 });
 
-// Cryptographic PIN hashing & verification helpers (Node.js crypto scrypt)
-const PIN_SALT = "bunkby_pin_salt_v1";
-
-function hashPin(pin: string): string {
-  const clean = String(pin).trim();
-  const hash = crypto.scryptSync(clean, PIN_SALT, 32);
-  return `scrypt:${hash.toString("hex")}`;
-}
-
-function verifyPin(candidatePin: string, storedHashOrPin: string | null): boolean {
-  if (!storedHashOrPin) return false;
-  const cleanCandidate = String(candidatePin).trim();
-  if (storedHashOrPin.startsWith("scrypt:")) {
-    const candidateHash = hashPin(cleanCandidate);
-    try {
-      return crypto.timingSafeEqual(Buffer.from(candidateHash), Buffer.from(storedHashOrPin));
-    } catch {
-      return false;
-    }
-  }
-  if (storedHashOrPin.startsWith("pbkdf2:")) {
-    const parts = storedHashOrPin.split(":");
-    if (parts.length !== 3) return false;
-    try {
-      const derived = crypto.pbkdf2Sync(cleanCandidate, Buffer.from(parts[1], "hex"), 100000, 32, "sha256").toString("hex");
-      return crypto.timingSafeEqual(Buffer.from(derived), Buffer.from(parts[2]));
-    } catch {
-      return false;
-    }
-  }
-  // Backward compatibility with un-hashed plaintext PINs in existing database
-  return cleanCandidate === String(storedHashOrPin).trim();
-}
-
 const EPHEMERAL_REPORT_HASH_KEY = crypto.randomBytes(32);
 
 function computeExpressKeyedHash(domain: string, value: string): string {
@@ -450,28 +570,43 @@ function scrubExpiredExpressIpHashes(): void {
   } catch (_) {}
 }
 
-// Authentication and Ownership verification helper (Strict Bearer / Header Token only)
-function getAuthenticatedLandlord(req: express.Request): { id: number; name: string; isAdmin: boolean } | null {
-  const token = (req.headers["x-landlord-token"] as string) || 
-    (req.headers.authorization && req.headers.authorization.startsWith("Bearer ") ? req.headers.authorization.slice(7) : null) ||
+function extractExpressAuthToken(req: express.Request): string | null {
+  const token =
+    (req.headers["x-landlord-token"] as string) ||
+    (req.headers.authorization && req.headers.authorization.startsWith("Bearer ")
+      ? req.headers.authorization.slice(7)
+      : null) ||
     req.body?.token;
-
   if (token && typeof token === "string" && token.trim().length >= 8) {
-    const landlord = db.prepare("SELECT id, full_name, verification_status FROM landlords WHERE auth_token = ?").get(token.trim()) as any;
-    if (landlord) {
-      const verificationStatus = String(landlord.verification_status || "pending").toLowerCase().trim();
-      return {
-        id: landlord.id,
-        name: landlord.full_name,
-        isAdmin: verificationStatus === "admin"
-      };
-    }
+    return token.trim();
   }
-
   return null;
 }
 
-function createSqliteAnalyticsAdapter(sqliteDb: any): AnalyticsDbAdapter {
+// Authentication and Ownership verification helper (Persistent landlord_sessions table)
+async function getAuthenticatedLandlord(
+  req: express.Request
+): Promise<{ id: number; name: string; isAdmin: boolean } | null> {
+  const token = extractExpressAuthToken(req);
+  if (!token) return null;
+  const session = await validateLandlordSessionByToken(
+    createSqliteAnalyticsAdapter(db),
+    token,
+    { touch: true }
+  );
+  if (!session) return null;
+  const status = session.verificationStatus.toLowerCase().trim();
+  if (status === "suspended" || status === "banned" || status === "removed") {
+    return null;
+  }
+  return {
+    id: session.id,
+    name: session.name,
+    isAdmin: session.isAdmin,
+  };
+}
+
+function createSqliteAnalyticsAdapter(sqliteDb: any): SharedDbAdapter & AnalyticsDbAdapter {
   return {
     async first<T = any>(sql: string, params: any[] = []): Promise<T | null> {
       const row = sqliteDb.prepare(sql).get(...params);
@@ -491,6 +626,7 @@ function createSqliteAnalyticsAdapter(sqliteDb: any): AnalyticsDbAdapter {
 }
 
 // REST API Endpoints: Landlord Account & Authentication
+// Privacy: strictly reads landlords only (never exposes whatsapp_contacts)
 app.get("/api/landlords", (_req, res) => {
   try {
     const landlords = db.prepare("SELECT id, full_name, verification_status FROM landlords").all();
@@ -500,19 +636,24 @@ app.get("/api/landlords", (_req, res) => {
   }
 });
 
-app.post("/api/landlords", (req, res) => {
-  const { action, name, phone, pin, newPin, resetCode } = req.body; 
+app.post("/api/landlords", async (req, res) => {
+  const { action, name, phone, pin, newPin, resetCode } = req.body;
   if (!action || !phone) return res.status(400).json({ error: "Missing action or phone parameter." });
   const cleanName = (name || "").trim();
-  const phoneId = Number(String(phone).replace(/\D/g, ""));
+  const canonicalPhone = normalizeCanonicalWhatsAppPhone(String(phone));
+  const phoneId = Number(canonicalPhone || String(phone).replace(/\D/g, ""));
 
   if (!phoneId || phoneId < 1000000) {
     return res.status(400).json({ error: "Please enter a valid phone number with digits." });
   }
 
+  const dbAdapter = createSqliteAnalyticsAdapter(db);
+  await ensureLandlordSessionsTable(dbAdapter);
+  await ensureWhatsAppContactsTable(dbAdapter);
+
   try {
     if (action === "login") {
-      const landlord = findLandlordByPhoneSync(db, String(phone));
+      const landlord = (await findLandlordByPhone(dbAdapter, String(phone))) || findLandlordByPhoneSync(db, String(phone));
       if (!landlord) {
         return res.status(404).json({
           success: false,
@@ -521,7 +662,24 @@ app.post("/api/landlords", (req, res) => {
         });
       }
 
-      // Security PIN requirement
+      const statusLower = String(landlord.verification_status || "").toLowerCase().trim();
+      if (statusLower === "suspended" || statusLower === "banned" || statusLower === "removed") {
+        return res.status(403).json({
+          success: false,
+          error: "This landlord account has been suspended. Please contact BunkBy support.",
+          code: "ACCOUNT_SUSPENDED"
+        });
+      }
+
+      // Block claiming unpinned legacy accounts by phone number or name alone
+      if (!landlord.account_pin || String(landlord.account_pin).trim() === "") {
+        return res.status(403).json({
+          success: false,
+          error: "This account does not have a Security PIN yet. For your security, please verify ownership via WhatsApp one-time reset code to set your PIN.",
+          code: "UNPINNED_OWNERSHIP_VERIFICATION_REQUIRED"
+        });
+      }
+
       if (!pin || String(pin).trim().length < 4) {
         return res.status(401).json({
           success: false,
@@ -530,44 +688,43 @@ app.post("/api/landlords", (req, res) => {
         });
       }
 
-      if (landlord.account_pin) {
-        if (!verifyPin(String(pin), landlord.account_pin)) {
-          return res.status(401).json({
-            success: false,
-            error: "Incorrect Security PIN. Please verify your PIN or use Account Recovery.",
-            code: "INVALID_PIN"
-          });
-        }
-        // Transparent upgrade from legacy plaintext to scrypt hash upon successful authentication
-        if (!landlord.account_pin.startsWith("scrypt:")) {
-          db.prepare("UPDATE landlords SET account_pin = ? WHERE id = ?").run(hashPin(String(pin)), landlord.id);
-        }
-      } else {
-        // Legacy unpinned landlord: must verify registered full name before establishing permanent PIN
-        if (cleanName && landlord.full_name.toLowerCase().trim() !== cleanName.toLowerCase().trim()) {
-          return res.status(401).json({
-            success: false,
-            error: "Name provided does not match the registered account details.",
-            code: "NAME_MISMATCH"
-          });
-        }
-        db.prepare("UPDATE landlords SET account_pin = ? WHERE id = ?").run(hashPin(String(pin)), landlord.id);
+      const storedPin = String(landlord.account_pin);
+      const valid = await verifyPinCrossRuntime(String(pin), storedPin);
+      if (!valid) {
+        return res.status(401).json({
+          success: false,
+          error: "Incorrect Security PIN. Please verify your PIN or use Account Recovery.",
+          code: "INVALID_PIN"
+        });
       }
 
-      // Issue fresh cryptographically secure auth session token
-      const token = crypto.randomUUID();
-      db.prepare("UPDATE landlords SET auth_token = ? WHERE id = ?").run(token, landlord.id);
+      if (needsPinHashUpgrade(storedPin)) {
+        const upgradedHash = await hashPinPbkdf2(String(pin));
+        db.prepare("UPDATE landlords SET account_pin = ?, auth_token = NULL WHERE id = ?")
+          .run(upgradedHash, landlord.id);
+      } else {
+        db.prepare("UPDATE landlords SET auth_token = NULL WHERE id = ?").run(landlord.id);
+      }
+
+      const session = await createLandlordSession(dbAdapter, {
+        landlordId: Number(landlord.id),
+        sessionType: "web",
+        whatsappPhone: canonicalPhone || null,
+      });
 
       return res.json({
         success: true,
-        token,
+        token: session.rawToken,
         hasPin: true,
+        sessionExpiresAt: session.expiresAt,
         landlord: {
           id: landlord.id,
           name: landlord.full_name,
+          full_name: landlord.full_name,
           phone: String(landlord.id),
           isVerified: landlord.verification_status === "approved" || landlord.verification_status === "verified",
           status: landlord.verification_status,
+          verification_status: landlord.verification_status,
           role: String(landlord.verification_status || "").toLowerCase().trim() === "admin" ? "Admin" : "Landlord"
         }
       });
@@ -576,7 +733,7 @@ app.post("/api/landlords", (req, res) => {
         return res.status(400).json({ error: "Your full name is required to create an account." });
       }
 
-      const existing = findLandlordByPhoneSync(db, String(phone));
+      const existing = await findLandlordByPhone(dbAdapter, String(phone));
       if (existing) {
         return res.status(400).json({
           success: false,
@@ -585,35 +742,47 @@ app.post("/api/landlords", (req, res) => {
         });
       }
 
-      if (!pin || String(pin).trim().length < 4) {
+      const cleanPin = String(pin || "").trim();
+      if (!/^\d{4,8}$/.test(cleanPin)) {
         return res.status(400).json({
           success: false,
-          error: "A Security PIN of at least 4 digits is required to protect your account.",
+          error: "A 4 to 8 digit Security PIN is required to protect your account.",
           code: "PIN_REQUIRED"
         });
       }
 
-      const hashedPin = hashPin(String(pin));
-      const token = crypto.randomUUID();
+      const hashedPin = await hashPinPbkdf2(cleanPin);
+      db.prepare("INSERT INTO landlords (id, full_name, account_pin, auth_token, verification_status) VALUES (?, ?, ?, NULL, 'pending')")
+        .run(phoneId, cleanName, hashedPin);
 
-      const stmt = db.prepare("INSERT INTO landlords (id, full_name, account_pin, auth_token, verification_status) VALUES (?, ?, ?, ?, 'pending')");
-      stmt.run(phoneId, cleanName, hashedPin, token);
-      
+      try {
+        await linkWhatsAppContactToLandlord(dbAdapter, canonicalPhone || String(phone), phoneId);
+      } catch (_) {}
+
+      const session = await createLandlordSession(dbAdapter, {
+        landlordId: phoneId,
+        sessionType: "web",
+        whatsappPhone: canonicalPhone || null,
+      });
+
       return res.status(201).json({
         success: true,
-        token,
+        token: session.rawToken,
         hasPin: true,
+        sessionExpiresAt: session.expiresAt,
         landlord: {
           id: phoneId,
           name: cleanName,
+          full_name: cleanName,
           phone: String(phoneId),
           isVerified: false,
           status: "pending",
+          verification_status: "pending",
           role: "Landlord"
         }
       });
     } else if (action === "recover" || action === "reset_pin") {
-      const landlord = findLandlordByPhoneSync(db, String(phone));
+      const landlord = await findLandlordByPhone(dbAdapter, String(phone));
       if (!landlord) {
         return res.status(404).json({
           success: false,
@@ -644,34 +813,63 @@ app.post("/api/landlords", (req, res) => {
         });
       }
 
-      const hashedNewPin = hashPin(cleanNewPin);
-      const token = crypto.randomUUID();
-      db.prepare("UPDATE landlords SET account_pin = ?, auth_token = ? WHERE id = ?").run(hashedNewPin, token, landlord.id);
+      const hashedNewPin = await hashPinPbkdf2(cleanNewPin);
+      db.prepare("UPDATE landlords SET account_pin = ?, auth_token = NULL WHERE id = ?")
+        .run(hashedNewPin, landlord.id);
+
+      // Invalidate ALL existing web & WhatsApp sessions on PIN reset
+      await revokeAllLandlordSessions(dbAdapter, Number(landlord.id));
+
+      const session = await createLandlordSession(dbAdapter, {
+        landlordId: Number(landlord.id),
+        sessionType: "web",
+        whatsappPhone: canonicalPhone || null,
+      });
 
       return res.json({
         success: true,
-        message: "Security PIN updated successfully. Your account is now logged in.",
-        token,
+        message: "Security PIN updated successfully. Previous sessions were signed out and you are now logged in.",
+        token: session.rawToken,
         hasPin: true,
+        sessionExpiresAt: session.expiresAt,
         landlord: {
           id: landlord.id,
           name: landlord.full_name,
+          full_name: landlord.full_name,
           phone: String(landlord.id),
           isVerified: landlord.verification_status === "approved" || landlord.verification_status === "verified",
           status: landlord.verification_status,
+          verification_status: landlord.verification_status,
           role: String(landlord.verification_status || "").toLowerCase().trim() === "admin" ? "Admin" : "Landlord"
         }
       });
     } else if (action === "set_pin") {
-      const requester = getAuthenticatedLandlord(req);
-      if (!requester || requester.id !== phoneId) {
+      const requester = await getAuthenticatedLandlord(req);
+      const targetCandidates = getLandlordPhoneIdCandidates(String(phone));
+      if (!requester || !targetCandidates.includes(requester.id)) {
         return res.status(401).json({ error: "Authentication required to update PIN." });
       }
-      if (!pin || String(pin).trim().length < 4) {
-        return res.status(400).json({ error: "PIN must be at least 4 digits." });
+      const cleanNewPin = String(pin || "").trim();
+      if (!/^\d{4,8}$/.test(cleanNewPin)) {
+        return res.status(400).json({ error: "PIN must be 4 to 8 digits." });
       }
-      db.prepare("UPDATE landlords SET account_pin = ? WHERE id = ?").run(hashPin(String(pin)), phoneId);
-      return res.json({ success: true, message: "Security PIN saved successfully." });
+      const hashed = await hashPinPbkdf2(cleanNewPin);
+      db.prepare("UPDATE landlords SET account_pin = ?, auth_token = NULL WHERE id = ?")
+        .run(hashed, requester.id);
+
+      await revokeAllLandlordSessions(dbAdapter, requester.id);
+      const nextSession = await createLandlordSession(dbAdapter, {
+        landlordId: requester.id,
+        sessionType: "web",
+        whatsappPhone: canonicalPhone || null,
+      });
+
+      return res.json({
+        success: true,
+        token: nextSession.rawToken,
+        sessionExpiresAt: nextSession.expiresAt,
+        message: "Security PIN updated and previous sessions signed out.",
+      });
     }
 
     res.status(400).json({ error: "Unsupported action." });
@@ -681,8 +879,13 @@ app.post("/api/landlords", (req, res) => {
 });
 
 // Logout and token revocation endpoint
-app.post("/api/landlords/logout", (req, res) => {
-  const requester = getAuthenticatedLandlord(req);
+app.post("/api/landlords/logout", async (req, res) => {
+  const token = extractExpressAuthToken(req);
+  const dbAdapter = createSqliteAnalyticsAdapter(db);
+  if (token) {
+    await revokeLandlordSessionByToken(dbAdapter, token);
+  }
+  const requester = await getAuthenticatedLandlord(req);
   if (requester) {
     db.prepare("UPDATE landlords SET auth_token = NULL WHERE id = ?").run(requester.id);
   }
@@ -694,71 +897,110 @@ app.get("/api/listings", async (req, res) => {
     const rawRows = db.prepare(`
       SELECT 
         listings.*, 
-        landlords.full_name as landlordName 
+        landlords.full_name as landlordName,
+        landlords.verification_status as landlordVerificationStatus
       FROM listings 
       LEFT JOIN landlords ON listings.landlord_id = landlords.id 
-      WHERE listings.verification_status != 'Delisted'
-        AND COALESCE(listings.verification_status, 'Active') NOT IN ('Hidden', 'Removed')
-      ORDER BY listings.created_at DESC
+      WHERE ${publicActiveListingSqlWhere("listings")}
+      ORDER BY listings.created_at DESC, listings.id DESC
     `).all() as any[];
 
-    const listingIds = rawRows
+    const eligibleRows = rawRows.filter((row: any) => isPublicListingEligible(row));
+
+    const listingIds = eligibleRows
       .map((r) => Number(r.id))
       .filter((id) => Number.isInteger(id) && id > 0);
     const viewCounts = await getPublicListingViewCounts(createSqliteAnalyticsAdapter(db), listingIds);
 
-    const listings = rawRows.map((row: any) => {
-      const { reports_count: _privateReportsCount, ...publicRow } = row;
-      return {
-        ...publicRow,
-        category: row.category || (
-          ["Lodge / Guesthouse", "Hotel", "Lodge", "Guesthouse", "Bed & Breakfast"].includes(row.property_type)
-            ? "hospitality"
-            : ["Commercial", "Shop", "Warehouse", "Table", "Office"].includes(row.property_type)
-            ? "commercial"
-            : ["Student Hostel", "Boarding House", "Single Student Room", "Shared Student Room"].includes(row.property_type) || row.tenant_type === "Student"
-            ? "student"
-            : "residential"
-        ),
-        businessName: row.business_name || null,
-        frequency: row.rent_cycle,
-        propertyType: row.property_type,
-        tenantType: row.tenant_type,
-        amenities: typeof row.amenities === "string" ? JSON.parse(row.amenities || "[]") : (row.amenities || []),
-        contactMethod: row.contact_method,
-        phone: row.contact_phone,
-        images: (() => {
-        if (!row.image_url) return [];
-        const str = String(row.image_url).trim();
-        if (str.startsWith("[")) {
-          try {
-            const arr = JSON.parse(str);
-            if (Array.isArray(arr)) return arr;
-          } catch (_) {}
-        }
-        return [str];
-      })(),
-        status: row.verification_status,
-        createdAt: row.created_at,
-        leadsCount: row.leads_count,
-        viewsCount: viewCounts[String(row.id)] || 0,
-        isPremium: Boolean(row.is_premium),
-        listingTier: row.listing_tier || (row.is_premium ? "paid" : "free"),
-        expiryDate: row.expiry_date,
-        isSample: Boolean(row.is_sample)
-      };
-    });
+    const listings = eligibleRows
+      .map((row: any) => {
+        const { reports_count: _privateReportsCount, ...publicRow } = row;
+        return {
+          ...publicRow,
+          category: row.category || (
+            ["Lodge / Guesthouse", "Hotel", "Lodge", "Guesthouse", "Bed & Breakfast"].includes(row.property_type)
+              ? "hospitality"
+              : ["Commercial", "Shop", "Warehouse", "Table", "Office"].includes(row.property_type)
+              ? "commercial"
+              : ["Student Hostel", "Boarding House", "Single Student Room", "Shared Student Room"].includes(row.property_type) || row.tenant_type === "Student"
+              ? "student"
+              : "residential"
+          ),
+          businessName: row.business_name || null,
+          frequency: row.rent_cycle,
+          propertyType: row.property_type,
+          tenantType: row.tenant_type,
+          amenities: typeof row.amenities === "string" ? JSON.parse(row.amenities || "[]") : (row.amenities || []),
+          contactMethod: row.contact_method,
+          phone: row.contact_phone,
+          isVerifiedLandlord: Boolean(
+            row.landlordVerificationStatus === "verified" ||
+              row.landlordVerificationStatus === "approved"
+          ),
+          images: (() => {
+            if (!row.image_url) return [];
+            const str = String(row.image_url).trim();
+            if (str.startsWith("[")) {
+              try {
+                const arr = JSON.parse(str);
+                if (Array.isArray(arr)) return arr;
+              } catch (_) {}
+            }
+            return [str];
+          })(),
+          status: row.verification_status,
+          createdAt: row.created_at,
+          leadsCount: row.leads_count,
+          viewsCount: viewCounts[String(row.id)] || 0,
+          isPremium: Boolean(row.is_premium),
+          listingTier: row.listing_tier || (row.is_premium ? "paid" : "free"),
+          expiryDate: row.expiry_date,
+          isSample: Boolean(row.is_sample)
+        };
+      })
+      .sort(compareListingsNewest);
     res.json({ listings });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post("/api/listings", (req, res) => {
+app.post("/api/listings", async (req, res) => {
+  const requester = await getAuthenticatedLandlord(req);
+  if (!requester) {
+    return res.status(401).json({
+      error: "Unauthorized: Valid landlord authentication token is required to publish a listing.",
+    });
+  }
+
   const {
-    title, suburb, price, landlord_id, verification_status, image_url, images, landmark, city, deposit, property_type, tenant_type, rent_cycle, contact_method, contact_phone, amenities,
-    category, business_name, businessName, is_premium, isPremium, listing_tier, listingTier, expiry_date, expiryDate
-  } = req.body;
+    title,
+    suburb,
+    price,
+    image_url,
+    images,
+    landmark,
+    city,
+    deposit,
+    property_type,
+    tenant_type,
+    rent_cycle,
+    contact_method,
+    contact_phone,
+    amenities,
+    category,
+    business_name,
+    businessName,
+  } = req.body || {};
+
+  const cleanTitle = String(title || "").trim();
+  const cleanSuburb = String(suburb || "").trim();
+  const numericPrice = Number(price);
+  if (!cleanTitle || !cleanSuburb || !Number.isFinite(numericPrice) || numericPrice < 0) {
+    return res.status(400).json({
+      error: "Title, suburb, and a valid non-negative price are required.",
+    });
+  }
 
   const placeholderIds = [
     "photo-1522771739844-6a9f6d5f14af",
@@ -803,19 +1045,20 @@ app.post("/api/listings", (req, res) => {
   }
   const sanitizedImageUrl = realImgs.length > 1 ? JSON.stringify(realImgs) : realImgs[0];
 
-  const resolvedCategory = category || (
-    ["Lodge / Guesthouse", "Hotel", "Lodge", "Guesthouse", "Bed & Breakfast"].includes(property_type)
-      ? "hospitality"
-      : ["Commercial", "Shop", "Warehouse", "Table", "Office"].includes(property_type)
-      ? "commercial"
-      : ["Student Hostel", "Boarding House", "Single Student Room", "Shared Student Room"].includes(property_type) || tenant_type === "Student"
-      ? "student"
-      : "residential"
-  );
+  const resolvedCategory = resolveListingCategory({
+    category,
+    propertyType: property_type,
+    tenantType: tenant_type,
+  });
   const resolvedBusinessName = business_name || businessName || null;
-  const resolvedIsPremium = (is_premium !== undefined ? is_premium : isPremium) ? 1 : (resolvedCategory === "hospitality" ? 1 : 0);
-  const resolvedTier = listing_tier || listingTier || (resolvedCategory === "hospitality" ? "paid" : "free");
-  const resolvedExpiry = expiry_date || expiryDate || (resolvedIsPremium ? new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString() : null);
+
+  // Server-controlled ownership, status, and free-listing defaults:
+  // never trust client-supplied landlord_id, verification_status, is_premium, listing_tier, or expiry_date.
+  const ownerLandlordId = requester.id;
+  const initialVerificationStatus = "Active";
+  const resolvedIsPremium = 0;
+  const resolvedTier = "free";
+  const resolvedExpiry = null;
 
   try {
     const stmt = db.prepare(`
@@ -825,14 +1068,36 @@ app.post("/api/listings", (req, res) => {
     `);
 
     const result = stmt.run(
-      title, suburb, Number(price), landlord_id || null, verification_status || 'Active', 
-      sanitizedImageUrl, landmark || null, city || null, Number(deposit || 0), 
-      property_type || null, tenant_type || null, rent_cycle || 'Month', 
-      contact_method || null, contact_phone || null, typeof amenities === "string" ? amenities : JSON.stringify(amenities || []),
-      resolvedCategory, resolvedBusinessName, resolvedIsPremium, resolvedTier, resolvedExpiry
+      cleanTitle,
+      cleanSuburb,
+      numericPrice,
+      ownerLandlordId,
+      initialVerificationStatus,
+      sanitizedImageUrl,
+      landmark || null,
+      city || null,
+      Number(deposit || 0),
+      property_type || null,
+      tenant_type || null,
+      rent_cycle || "Month",
+      contact_method || null,
+      contact_phone || null,
+      typeof amenities === "string" ? amenities : JSON.stringify(amenities || []),
+      resolvedCategory,
+      resolvedBusinessName,
+      resolvedIsPremium,
+      resolvedTier,
+      resolvedExpiry
     );
 
-    res.status(201).json({ success: true, id: result.lastInsertRowid });
+    res.status(201).json({
+      success: true,
+      id: result.lastInsertRowid,
+      landlord_id: ownerLandlordId,
+      status: initialVerificationStatus,
+      isPremium: false,
+      listingTier: resolvedTier,
+    });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -912,8 +1177,8 @@ app.post(["/api/rooms/:id/report", "/api/listings/:id/report"], (req, res) => {
     const insertRes = db.prepare(`
       INSERT INTO listing_reports (
         listing_id, reason, details, reporter_name, reporter_phone,
-        reporter_token_hash, ip_hash, ip_hash_expires_at, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now', '+30 days'), 'pending')
+        reporter_token_hash, ip_hash, ip_hash_expires_at, status, source
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now', '+30 days'), 'pending', 'website')
     `).run(cleanListingId, finalReason, finalDetails, finalReporterName, finalReporterPhone, reporterTokenHash, ipHash);
 
     try {
@@ -1096,8 +1361,8 @@ function executeExpressModeration({
   };
 }
 
-app.get("/api/admin", (req, res) => {
-  const requester = getAuthenticatedLandlord(req);
+app.get("/api/admin", async (req, res) => {
+  const requester = await getAuthenticatedLandlord(req);
   if (!requester) {
     return res.status(401).json({ error: "Authentication required: Please log in as an administrator." });
   }
@@ -1112,6 +1377,7 @@ app.get("/api/admin", (req, res) => {
     const reports = db.prepare(`
       SELECT
         r.id, r.listing_id, r.reason, r.details, r.reporter_name, r.reporter_phone,
+        COALESCE(r.source, 'website') AS source,
         CASE
           WHEN r.reporter_token_hash IS NOT NULL AND r.reporter_token_hash != ''
             THEN 'TEN-' || UPPER(SUBSTR(r.reporter_token_hash, 1, 8))
@@ -1149,8 +1415,8 @@ app.get("/api/admin", (req, res) => {
   }
 });
 
-app.get("/api/admin/reports", (req, res) => {
-  const requester = getAuthenticatedLandlord(req);
+app.get("/api/admin/reports", async (req, res) => {
+  const requester = await getAuthenticatedLandlord(req);
   if (!requester) {
     return res.status(401).json({ error: "Authentication required: Please log in as an administrator." });
   }
@@ -1161,6 +1427,7 @@ app.get("/api/admin/reports", (req, res) => {
   try {
     scrubExpiredExpressIpHashes();
     const statusFilter = String(req.query.status || "all").trim();
+    const sourceFilter = String(req.query.source || "all").trim().toLowerCase();
     const listingIdParam = String(req.query.listingId || "").trim();
     const searchQuery = String(req.query.q || "").trim();
 
@@ -1169,6 +1436,10 @@ app.get("/api/admin/reports", (req, res) => {
     if (statusFilter && statusFilter !== "all" && ["pending", "under_review", "action_taken", "dismissed", "resolved"].includes(statusFilter)) {
       whereClauses.push("r.status = ?");
       params.push(statusFilter);
+    }
+    if (sourceFilter === "website" || sourceFilter === "whatsapp") {
+      whereClauses.push("COALESCE(r.source, 'website') = ?");
+      params.push(sourceFilter);
     }
     if (listingIdParam && /^\d+$/.test(listingIdParam)) {
       whereClauses.push("r.listing_id = ?");
@@ -1185,6 +1456,7 @@ app.get("/api/admin/reports", (req, res) => {
     const reports = db.prepare(`
       SELECT
         r.id, r.listing_id, r.reason, r.details, r.reporter_name, r.reporter_phone,
+        COALESCE(r.source, 'website') AS source,
         CASE
           WHEN r.reporter_token_hash IS NOT NULL AND r.reporter_token_hash != ''
             THEN 'TEN-' || UPPER(SUBSTR(r.reporter_token_hash, 1, 8))
@@ -1222,6 +1494,7 @@ app.get("/api/admin/reports", (req, res) => {
     `).all(...params);
 
     const countsRows = db.prepare("SELECT status, COUNT(*) as cnt FROM listing_reports GROUP BY status").all() as any[];
+    const sourceRows = db.prepare("SELECT COALESCE(source, 'website') as src, COUNT(*) as cnt FROM listing_reports GROUP BY COALESCE(source, 'website')").all() as any[];
     const visRow = db.prepare(`
       SELECT
         SUM(CASE WHEN verification_status = 'Hidden' THEN 1 ELSE 0 END) as hidden_listings,
@@ -1250,11 +1523,21 @@ app.get("/api/admin/reports", (req, res) => {
       statusCounts.total += Number(row.cnt || 0);
     }
 
+    const sourceCounts = { website: 0, whatsapp: 0 };
+    for (const sRow of sourceRows) {
+      if (String(sRow.src) === "whatsapp") {
+        sourceCounts.whatsapp += Number(sRow.cnt || 0);
+      } else {
+        sourceCounts.website += Number(sRow.cnt || 0);
+      }
+    }
+
     res.json({
       reports,
       moderationActions,
       stats: {
         ...statusCounts,
+        sourceCounts,
         hiddenListings: Number(visRow?.hidden_listings || 0),
         removedListings: Number(visRow?.removed_listings || 0),
       },
@@ -1264,8 +1547,8 @@ app.get("/api/admin/reports", (req, res) => {
   }
 });
 
-app.get("/api/admin/reports/:id", (req, res) => {
-  const requester = getAuthenticatedLandlord(req);
+app.get("/api/admin/reports/:id", async (req, res) => {
+  const requester = await getAuthenticatedLandlord(req);
   if (!requester) return res.status(401).json({ error: "Authentication required." });
   if (!requester.isAdmin) return res.status(403).json({ error: "Forbidden: Administrator privileges required." });
 
@@ -1278,6 +1561,7 @@ app.get("/api/admin/reports/:id", (req, res) => {
     const report = db.prepare(`
       SELECT
         r.id, r.listing_id, r.reason, r.details, r.reporter_name, r.reporter_phone,
+        COALESCE(r.source, 'website') AS source,
         CASE
           WHEN r.reporter_token_hash IS NOT NULL AND r.reporter_token_hash != ''
             THEN 'TEN-' || UPPER(SUBSTR(r.reporter_token_hash, 1, 8))
@@ -1307,6 +1591,7 @@ app.get("/api/admin/reports/:id", (req, res) => {
     const siblingReports = db.prepare(`
       SELECT
         id, reason, details, reporter_name, reporter_phone,
+        COALESCE(source, 'website') AS source,
         CASE
           WHEN reporter_token_hash IS NOT NULL AND reporter_token_hash != ''
             THEN 'TEN-' || UPPER(SUBSTR(reporter_token_hash, 1, 8))
@@ -1330,8 +1615,8 @@ app.get("/api/admin/reports/:id", (req, res) => {
   }
 });
 
-app.post(["/api/admin/reports/:id", "/api/admin/reports/:id/moderate"], (req, res) => {
-  const requester = getAuthenticatedLandlord(req);
+app.post(["/api/admin/reports/:id", "/api/admin/reports/:id/moderate"], async (req, res) => {
+  const requester = await getAuthenticatedLandlord(req);
   if (!requester) return res.status(401).json({ error: "Authentication required." });
   if (!requester.isAdmin) return res.status(403).json({ error: "Forbidden: Administrator privileges required." });
   try {
@@ -1342,8 +1627,8 @@ app.post(["/api/admin/reports/:id", "/api/admin/reports/:id/moderate"], (req, re
   }
 });
 
-app.patch("/api/admin/reports/:id", (req, res) => {
-  const requester = getAuthenticatedLandlord(req);
+app.patch("/api/admin/reports/:id", async (req, res) => {
+  const requester = await getAuthenticatedLandlord(req);
   if (!requester) return res.status(401).json({ error: "Authentication required." });
   if (!requester.isAdmin) return res.status(403).json({ error: "Forbidden: Administrator privileges required." });
   try {
@@ -1354,8 +1639,8 @@ app.patch("/api/admin/reports/:id", (req, res) => {
   }
 });
 
-app.post("/api/admin/listings/:id/moderate", (req, res) => {
-  const requester = getAuthenticatedLandlord(req);
+app.post("/api/admin/listings/:id/moderate", async (req, res) => {
+  const requester = await getAuthenticatedLandlord(req);
   if (!requester) return res.status(401).json({ error: "Authentication required." });
   if (!requester.isAdmin) return res.status(403).json({ error: "Forbidden: Administrator privileges required." });
   try {
@@ -1371,8 +1656,8 @@ app.post("/api/admin/listings/:id/moderate", (req, res) => {
   }
 });
 
-app.post("/api/admin", (req, res) => {
-  const requester = getAuthenticatedLandlord(req);
+app.post("/api/admin", async (req, res) => {
+  const requester = await getAuthenticatedLandlord(req);
   if (!requester || !requester.isAdmin) {
     return res.status(403).json({ error: "Forbidden: Administrator privileges required to perform administrative mutations." });
   }
@@ -1383,9 +1668,14 @@ app.post("/api/admin", (req, res) => {
 
   try {
     if (action === "verify") {
-      const nextStatus = status || "verified";
+      if (!targetLandlordId) {
+        return res.status(400).json({ error: "Missing landlord ID." });
+      }
+      const nextStatus = String(status || "verified").trim().toLowerCase();
+      if (!(ALLOWED_LANDLORD_VERIFICATION_STATUSES as readonly string[]).includes(nextStatus)) {
+        return res.status(400).json({ error: `Invalid landlord verification status '${nextStatus}'.` });
+      }
       db.prepare("UPDATE landlords SET verification_status = ? WHERE id = ?").run(nextStatus, targetLandlordId);
-      db.prepare("UPDATE listings SET verification_status = ? WHERE landlord_id = ? AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')").run(nextStatus === "verified" ? "Active" : "Delisted", targetLandlordId);
       return res.json({ success: true, updated: targetLandlordId, status: nextStatus });
     } else if (action === "deleteLandlord") {
       db.prepare(`
@@ -1484,12 +1774,26 @@ app.get(["/api/rooms/:id", "/api/listings/:id"], async (req, res) => {
   }
 });
 
-app.put("/api/rooms/:id", (req, res) => {
+app.put("/api/rooms/:id", async (req, res) => {
   const { id } = req.params;
   const {
-    title, suburb, price, image_url, landmark, city, deposit, property_type, tenant_type, rent_cycle, contact_method, contact_phone, amenities,
-    category, business_name, businessName, is_premium, isPremium, listing_tier, listingTier, verification_status, status
-  } = req.body;
+    title,
+    suburb,
+    price,
+    image_url,
+    landmark,
+    city,
+    deposit,
+    property_type,
+    tenant_type,
+    rent_cycle,
+    contact_method,
+    contact_phone,
+    amenities,
+    category,
+    business_name,
+    businessName,
+  } = req.body || {};
 
   try {
     const existingListing = db.prepare("SELECT * FROM listings WHERE id = ?").get(id) as any;
@@ -1498,93 +1802,160 @@ app.put("/api/rooms/:id", (req, res) => {
     }
 
     // Server-side authentication and ownership check
-    const requester = getAuthenticatedLandlord(req);
+    const requester = await getAuthenticatedLandlord(req);
     if (!requester) {
       return res.status(401).json({ error: "Unauthorized: Valid landlord authentication token is required." });
     }
-    if (existingListing.landlord_id && requester.id !== existingListing.landlord_id && !requester.isAdmin) {
+    const ownsListing =
+      existingListing.landlord_id !== null &&
+      existingListing.landlord_id !== undefined &&
+      Number(requester.id) === Number(existingListing.landlord_id);
+    if (!ownsListing && !requester.isAdmin) {
       return res.status(403).json({ error: "Forbidden: You do not have permission to modify another landlord's listing." });
     }
 
-    const resolvedCategory = category || (["Lodge / Guesthouse", "Hotel", "Lodge", "Guesthouse", "Bed & Breakfast"].includes(property_type) ? "hospitality" : "residential");
-    const resolvedBusinessName = business_name || businessName || null;
-    const resolvedIsPremium = (is_premium !== undefined ? is_premium : isPremium) ? 1 : 0;
-    const resolvedTier = listing_tier || listingTier || (resolvedIsPremium ? "paid" : "free");
-    const isModeratedLocked =
-      !requester.isAdmin &&
-      (existingListing.verification_status === "Hidden" || existingListing.verification_status === "Removed");
-    const resolvedStatus = isModeratedLocked
-      ? existingListing.verification_status
-      : verification_status || status || existingListing.verification_status || 'Active';
+    if (!requester.isAdmin && isModerationLockedStatus(existingListing.verification_status)) {
+      return res.status(403).json({
+        error: `Forbidden: This listing is currently ${String(existingListing.verification_status).toLowerCase()} by BunkBy moderation and cannot be modified without administrator review.`,
+      });
+    }
 
+    const resolvedTitle =
+      title !== undefined ? String(title).trim() : String(existingListing.title || "").trim();
+    const resolvedSuburb =
+      suburb !== undefined ? String(suburb).trim() : String(existingListing.suburb || "").trim();
+    const resolvedPrice =
+      price !== undefined && price !== null && String(price).trim() !== ""
+        ? Number(price)
+        : Number(existingListing.price);
+
+    if (!resolvedTitle || !resolvedSuburb) {
+      return res.status(400).json({ error: "Property title and suburb are required." });
+    }
+    if (!Number.isFinite(resolvedPrice) || resolvedPrice < 0) {
+      return res.status(400).json({ error: "Please provide a valid non-negative price." });
+    }
+
+    const resolvedCategory = resolveListingCategory({
+      category,
+      propertyType: property_type !== undefined ? property_type : existingListing.property_type,
+      tenantType: tenant_type !== undefined ? tenant_type : existingListing.tenant_type,
+      existingCategory: existingListing.category,
+    });
+    const resolvedBusinessName =
+      business_name !== undefined || businessName !== undefined
+        ? business_name || businessName || null
+        : existingListing.business_name || null;
+    const resolvedImageUrl =
+      typeof image_url === "string" && image_url.trim().length > 0
+        ? image_url.trim()
+        : existingListing.image_url || null;
+    const resolvedAmenities =
+      amenities === undefined
+        ? existingListing.amenities || "[]"
+        : typeof amenities === "string"
+          ? amenities
+          : JSON.stringify(amenities || []);
+
+    // Protected fields (verification_status, is_premium, listing_tier, expiry_date, landlord_id)
+    // are intentionally excluded from ordinary editing so Expired/Rented/Delisted/Hidden/Removed
+    // listings cannot be reactivated or promoted through PUT /api/rooms/:id.
     const stmt = db.prepare(`
       UPDATE listings SET
         title = ?, suburb = ?, price = ?, image_url = ?, landmark = ?, city = ?, deposit = ?, property_type = ?, tenant_type = ?, rent_cycle = ?, contact_method = ?, contact_phone = ?, amenities = ?,
-        category = ?, business_name = ?, is_premium = ?, listing_tier = ?, verification_status = ?
+        category = ?, business_name = ?
       WHERE id = ?
     `);
 
     stmt.run(
-      title, suburb, Number(price), image_url || null, landmark || null, city || null, Number(deposit || 0), 
-      property_type || null, tenant_type || null, rent_cycle || 'Month', 
-      contact_method || null, contact_phone || null, typeof amenities === "string" ? amenities : JSON.stringify(amenities || []),
-      resolvedCategory, resolvedBusinessName, resolvedIsPremium, resolvedTier, resolvedStatus,
+      resolvedTitle,
+      resolvedSuburb,
+      resolvedPrice,
+      resolvedImageUrl,
+      landmark !== undefined ? landmark || null : existingListing.landmark || null,
+      city !== undefined ? city || null : existingListing.city || null,
+      deposit !== undefined ? Number(deposit || 0) : Number(existingListing.deposit || 0),
+      property_type !== undefined ? property_type || null : existingListing.property_type || null,
+      tenant_type !== undefined ? tenant_type || null : existingListing.tenant_type || null,
+      rent_cycle !== undefined ? rent_cycle || "Month" : existingListing.rent_cycle || "Month",
+      contact_method !== undefined ? contact_method || null : existingListing.contact_method || null,
+      contact_phone !== undefined ? contact_phone || null : existingListing.contact_phone || null,
+      resolvedAmenities,
+      resolvedCategory,
+      resolvedBusinessName,
       id
     );
 
-    res.json({ success: true });
+    res.json({
+      success: true,
+      status: existingListing.verification_status,
+      isPremium: Boolean(existingListing.is_premium),
+      listingTier: existingListing.listing_tier || "free",
+      expiryDate: existingListing.expiry_date || null,
+    });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post("/api/rooms/:id/set-status", (req, res) => {
-  const { status } = req.body;
+app.post("/api/rooms/:id/set-status", async (req, res) => {
+  const { status } = req.body || {};
   if (!status) return res.status(400).json({ error: "Missing status parameter" });
   try {
     const existingListing = db.prepare("SELECT * FROM listings WHERE id = ?").get(req.params.id) as any;
     if (!existingListing) return res.status(404).json({ error: "Listing not found" });
 
-    const requester = getAuthenticatedLandlord(req);
+    const requester = await getAuthenticatedLandlord(req);
     if (!requester) {
       return res.status(401).json({ error: "Unauthorized: Valid landlord authentication token is required." });
     }
-    if (existingListing.landlord_id && requester.id !== existingListing.landlord_id && !requester.isAdmin) {
+    const ownsListing =
+      existingListing.landlord_id !== null &&
+      existingListing.landlord_id !== undefined &&
+      Number(requester.id) === Number(existingListing.landlord_id);
+    if (!ownsListing && !requester.isAdmin) {
       return res.status(403).json({ error: "Forbidden: You do not have permission to change this listing status." });
     }
 
-    if (
-      !requester.isAdmin &&
-      (existingListing.verification_status === "Hidden" || existingListing.verification_status === "Removed")
-    ) {
-      return res.status(403).json({
-        error: `This listing is currently ${existingListing.verification_status.toLowerCase()} by BunkBy moderation and cannot be reactivated without administrator review.`
+    const transition = validateListingStatusTransition({
+      currentStatus: existingListing.verification_status,
+      nextStatus: status,
+      expiryDate: existingListing.expiry_date,
+      isAdmin: requester.isAdmin,
+    });
+    if (!transition.allowed || !transition.normalizedNext) {
+      return res.status(transition.statusCode || 403).json({
+        error: transition.error || "Status transition not permitted.",
       });
     }
 
-    db.prepare("UPDATE listings SET verification_status = ? WHERE id = ?").run(status, req.params.id);
-    res.json({ success: true, status });
+    db.prepare("UPDATE listings SET verification_status = ? WHERE id = ?").run(
+      transition.normalizedNext,
+      req.params.id
+    );
+    res.json({ success: true, status: transition.normalizedNext });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.delete("/api/rooms/:id", (req, res) => {
+app.delete("/api/rooms/:id", async (req, res) => {
   try {
     const existingListing = db.prepare("SELECT * FROM listings WHERE id = ?").get(req.params.id) as any;
     if (!existingListing) return res.status(404).json({ error: "Listing not found" });
 
-    const requester = getAuthenticatedLandlord(req);
+    const requester = await getAuthenticatedLandlord(req);
     if (!requester) {
       return res.status(401).json({ error: "Unauthorized: Valid landlord authentication token is required." });
     }
-    if (existingListing.landlord_id && requester.id !== existingListing.landlord_id && !requester.isAdmin) {
+    const ownsListing =
+      existingListing.landlord_id !== null &&
+      existingListing.landlord_id !== undefined &&
+      Number(requester.id) === Number(existingListing.landlord_id);
+    if (!ownsListing && !requester.isAdmin) {
       return res.status(403).json({ error: "Forbidden: You do not have permission to delete this listing." });
     }
-    if (
-      !requester.isAdmin &&
-      (existingListing.verification_status === "Hidden" || existingListing.verification_status === "Removed")
-    ) {
+    if (!requester.isAdmin && isModerationLockedStatus(existingListing.verification_status)) {
       return res.status(403).json({
         error: `Forbidden: This listing is currently ${String(existingListing.verification_status).toLowerCase()} by BunkBy moderation and cannot be deleted without administrator review.`
       });
@@ -1613,33 +1984,41 @@ app.delete("/api/rooms/:id", (req, res) => {
   }
 });
 
-app.post("/api/rooms/:id/toggle-status", (req, res) => {
+app.post("/api/rooms/:id/toggle-status", async (req, res) => {
   try {
     const listing = db.prepare("SELECT * FROM listings WHERE id = ?").get(req.params.id) as any;
     if (!listing) {
       return res.status(404).json({ error: "Listing not found" });
     }
 
-    const requester = getAuthenticatedLandlord(req);
+    const requester = await getAuthenticatedLandlord(req);
     if (!requester) {
       return res.status(401).json({ error: "Unauthorized: Valid landlord authentication token is required." });
     }
-    if (listing.landlord_id && requester.id !== listing.landlord_id && !requester.isAdmin) {
+    const ownsListing =
+      listing.landlord_id !== null &&
+      listing.landlord_id !== undefined &&
+      Number(requester.id) === Number(listing.landlord_id);
+    if (!ownsListing && !requester.isAdmin) {
       return res.status(403).json({ error: "Forbidden: You do not have permission to modify this listing." });
     }
 
-    if (
-      !requester.isAdmin &&
-      (listing.verification_status === "Hidden" || listing.verification_status === "Removed")
-    ) {
-      return res.status(403).json({
-        error: `This listing is currently ${listing.verification_status.toLowerCase()} by BunkBy moderation and cannot be reactivated without administrator review.`
+    const transition = resolveToggleStatusTarget({
+      currentStatus: listing.verification_status,
+      expiryDate: listing.expiry_date,
+      isAdmin: requester.isAdmin,
+    });
+    if (!transition.allowed || !transition.nextStatus) {
+      return res.status(transition.statusCode || 403).json({
+        error: transition.error || "Status transition not permitted.",
       });
     }
 
-    const nextStatus = listing.verification_status === "Active" ? "Delisted" : "Active";
-    db.prepare("UPDATE listings SET verification_status = ? WHERE id = ?").run(nextStatus, req.params.id);
-    res.json({ success: true, status: nextStatus });
+    db.prepare("UPDATE listings SET verification_status = ? WHERE id = ?").run(
+      transition.nextStatus,
+      req.params.id
+    );
+    res.json({ success: true, status: transition.nextStatus });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -1664,7 +2043,7 @@ app.post("/api/analytics/events", async (req, res) => {
 
     if (!isAdminSession) {
       try {
-        const requester = getAuthenticatedLandlord(req);
+        const requester = await getAuthenticatedLandlord(req);
         if (requester?.isAdmin) {
           isAdminSession = true;
         }
@@ -1678,6 +2057,7 @@ app.post("/api/analytics/events", async (req, res) => {
     const result = await recordPropertyEvent(createSqliteAnalyticsAdapter(db), {
       listingId: body?.listingId ?? body?.listing_id,
       eventType: body?.eventType ?? body?.event_type,
+      source: "website",
       visitorId: body?.visitorId ?? body?.visitor_id,
       fallbackEntropy: `${userAgent}:${acceptLang}`,
       userAgent,
@@ -1709,7 +2089,7 @@ app.post("/api/analytics/events", async (req, res) => {
 
 app.get("/api/analytics/landlord", async (req, res) => {
   try {
-    const requester = getAuthenticatedLandlord(req);
+    const requester = await getAuthenticatedLandlord(req);
     if (!requester) {
       return res.status(401).json({
         error: "Unauthorized: Please log in with your landlord account to view property analytics.",
@@ -1878,6 +2258,7 @@ app.get("/api/whatsapp", (req, res) => {
 interface WhatsAppDiagnosticLog {
   timestamp: string;
   field?: string;
+  messageId?: string | null;
   sender?: string;
   senderName?: string;
   incomingTextPreview?: string;
@@ -1906,11 +2287,12 @@ function recordWhatsAppDiagnostic(log: WhatsAppDiagnosticLog) {
   try {
     db.prepare(`
       INSERT INTO whatsapp_diagnostic_events (
-        timestamp, field, sender, sender_name, incoming_preview, message_type, action_taken, outbound_count, outbound_delivery, status, error
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        timestamp, field, message_id, sender, sender_name, incoming_preview, message_type, action_taken, outbound_count, outbound_delivery, status, error
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       log.timestamp || new Date().toISOString(),
       log.field || null,
+      log.messageId || null,
       log.sender || null,
       log.senderName || null,
       log.incomingTextPreview || null,
@@ -1932,8 +2314,20 @@ function recordWhatsAppDiagnostic(log: WhatsAppDiagnosticLog) {
   }
 }
 
-// Endpoint to view latest WhatsApp processing status and Meta error codes safely
-app.get("/api/whatsapp/diagnostics", (req, res) => {
+// Endpoint to view latest WhatsApp processing status and Meta error codes safely (Admin only)
+app.get("/api/whatsapp/diagnostics", async (req, res) => {
+  const requester = await getAuthenticatedLandlord(req);
+  if (!requester) {
+    return res.status(401).json({
+      error: "Authentication required: Please log in as an administrator.",
+    });
+  }
+  if (!requester.isAdmin) {
+    return res.status(403).json({
+      error: "Forbidden: Administrator privileges required.",
+    });
+  }
+
   let dbEvents: any[] = [];
   try {
     dbEvents = db.prepare(`
@@ -1952,6 +2346,7 @@ app.get("/api/whatsapp/diagnostics", (req, res) => {
     dbEvents = recentWhatsAppEvents;
   }
 
+  res.setHeader("Cache-Control", "no-store");
   res.json({
     status: "ok",
     metaConfigured: Boolean(process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID),
@@ -2017,20 +2412,40 @@ app.post(
       });
     }
 
-    // Acknowledge Meta with 200 OK only after signature verification and payload validation
-    res.status(200).json({ status: "received" });
-
     const eventTimestamp = new Date().toISOString();
     const field = parsedBody?.entry?.[0]?.changes?.[0]?.field || "unknown";
+    const changeVal = parsedBody?.entry?.[0]?.changes?.[0]?.value;
+    const msg = changeVal?.messages?.[0];
+    const contact = changeVal?.contacts?.[0];
+    const rawSender = msg?.from || contact?.wa_id || "";
+    const sanitizedSender = rawSender ? `${rawSender.slice(0, 4)}***${rawSender.slice(-3)}` : "unknown";
+    const messageId = msg?.id ? String(msg.id).trim() : null;
+    const textPreview = msg?.text?.body || msg?.interactive?.button_reply?.title || msg?.interactive?.list_reply?.title || msg?.type || "";
+
+    // Webhook retry idempotency: ignore duplicate Meta message_id before processing
+    if (messageId) {
+      try {
+        const existingDup = db
+          .prepare("SELECT id FROM whatsapp_diagnostic_events WHERE message_id = ? LIMIT 1")
+          .get(messageId);
+        if (existingDup) {
+          return res.status(200).json({ status: "duplicate_ignored", messageId });
+        }
+      } catch (_) {}
+    }
+
+    let preSessionStep: string | null = null;
+    if (rawSender) {
+      try {
+        const cleanSender = String(rawSender).replace(/^whatsapp:/i, "").trim();
+        const sess = db
+          .prepare("SELECT current_step FROM chatbot_sessions WHERE phone_number = ? LIMIT 1")
+          .get(cleanSender) as { current_step?: string } | undefined;
+        preSessionStep = sess?.current_step ? String(sess.current_step) : null;
+      } catch (_) {}
+    }
 
     try {
-      const changeVal = parsedBody?.entry?.[0]?.changes?.[0]?.value;
-      const msg = changeVal?.messages?.[0];
-      const contact = changeVal?.contacts?.[0];
-      const rawSender = msg?.from || contact?.wa_id || "";
-      const sanitizedSender = rawSender ? `${rawSender.slice(0, 4)}***${rawSender.slice(-3)}` : "unknown";
-      const textPreview = msg?.text?.body || msg?.interactive?.button_reply?.title || msg?.interactive?.list_reply?.title || msg?.type || "";
-
       console.log(`[WhatsApp Webhook Received] Incoming event (Field: ${field}, Sender: ${sanitizedSender})`);
 
       const baseUrl = process.env.APP_URL || `${req.protocol}://${req.get("host")}`;
@@ -2045,26 +2460,48 @@ app.post(
       });
       console.log(`[WhatsApp Webhook Processed] Event processing complete. Action: ${result.action}`);
 
+      const safePreview = redactDiagnosticText(
+        typeof textPreview === "string" ? textPreview : "",
+        {
+          sessionStep: result.diagnosticSessionStep ?? preSessionStep,
+          isReportInput:
+            result.diagnosticIsReportInput || preSessionStep === "AWAITING_REPORT_DETAILS",
+        }
+      ).slice(0, 120);
+
       recordWhatsAppDiagnostic({
         timestamp: eventTimestamp,
         field,
+        messageId,
         sender: sanitizedSender,
         senderName: contact?.profile?.name || "WhatsApp User",
-        incomingTextPreview: typeof textPreview === "string" ? textPreview.slice(0, 60) : "",
+        incomingTextPreview: safePreview,
         messageType: msg?.type || (changeVal?.statuses ? "status_receipt" : "unknown"),
         actionTaken: result.action,
         outboundCount: result.outboundPayloads?.length || 0,
         outboundDelivery: result.deliveryResults || [],
-        status: "processed"
+        status: "processed",
+        error: result.diagnosticNote,
       });
+
+      return res.status(200).json({ status: "received", action: result.action });
     } catch (err: any) {
       console.error("[WhatsApp Webhook Error]:", err.message || err);
       recordWhatsAppDiagnostic({
         timestamp: eventTimestamp,
         field,
+        messageId,
+        incomingTextPreview: redactDiagnosticText(
+          typeof textPreview === "string" ? textPreview : "",
+          {
+            sessionStep: preSessionStep,
+            isReportInput: preSessionStep === "AWAITING_REPORT_DETAILS",
+          }
+        ).slice(0, 120),
         status: "error",
         error: err.message || String(err)
       });
+      return res.status(200).json({ status: "received" });
     }
   }
 );
@@ -2174,10 +2611,13 @@ function querySqliteActiveListings(): any[] {
         landlords.verification_status as landlordVerificationStatus
       FROM listings
       LEFT JOIN landlords ON listings.landlord_id = landlords.id
-      WHERE listings.verification_status IN ('Active', 'verified')
-      ORDER BY COALESCE(listings.is_premium, 0) DESC, listings.created_at DESC, listings.id DESC
+      WHERE ${publicActiveListingSqlWhere("listings")}
+      ORDER BY listings.created_at DESC, listings.id DESC
     `).all() as any[];
-    return rows.map(normalizeListingRow).filter((l) => l && isListingAvailable(l));
+    return rows
+      .map(normalizeListingRow)
+      .filter((l) => l && isListingAvailable(l))
+      .sort(compareListingsNewest);
   } catch {
     return [];
   }
@@ -2357,4 +2797,8 @@ async function startServer() {
   });
 }
 
-startServer();
+if (process.env.BUNKBY_DISABLE_AUTO_LISTEN !== "1") {
+  startServer();
+}
+
+export { app, db };
