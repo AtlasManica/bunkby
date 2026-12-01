@@ -1,11 +1,13 @@
 import {
   computeKeyedHash,
+  createD1SharedAdapter,
   getClientIpFromRequest,
   jsonError,
   jsonOk,
   scrubExpiredIpHashes,
   AuthenticatedLandlord,
 } from "./security";
+import { ensureListingReportsSourceColumn } from "../../shared/whatsappReports";
 
 export const VALID_REPORT_STATUSES = [
   "pending",
@@ -158,12 +160,13 @@ export async function handleSubmitListingReport({
       );
     }
 
-    // 3. Insert report with 30-day IP hash retention expiry
+    // 3. Insert report with 30-day IP hash retention expiry & explicit 'website' source
+    await ensureListingReportsSourceColumn(createD1SharedAdapter(env.DB));
     const insertRes = await env.DB.prepare(
       `INSERT INTO listing_reports (
          listing_id, reason, details, reporter_name, reporter_phone,
-         reporter_token_hash, ip_hash, ip_hash_expires_at, status
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now', '+30 days'), 'pending')`
+         reporter_token_hash, ip_hash, ip_hash_expires_at, status, source
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now', '+30 days'), 'pending', 'website')`
     )
       .bind(
         cleanListingId,
@@ -222,9 +225,11 @@ export async function handleAdminListReports({
 }): Promise<Response> {
   try {
     await scrubExpiredIpHashes(env.DB);
+    await ensureListingReportsSourceColumn(createD1SharedAdapter(env.DB));
 
     const url = new URL(request.url);
     const statusFilter = (url.searchParams.get("status") || "all").trim();
+    const sourceFilter = (url.searchParams.get("source") || "all").trim().toLowerCase();
     const listingIdParam = (url.searchParams.get("listingId") || "").trim();
     const searchQuery = (url.searchParams.get("q") || "").trim();
 
@@ -238,6 +243,12 @@ export async function handleAdminListReports({
     ) {
       whereClauses.push("r.status = ?");
       params.push(statusFilter);
+    }
+
+    if (sourceFilter === "website") {
+      whereClauses.push("COALESCE(r.source, 'website') != 'whatsapp'");
+    } else if (sourceFilter === "whatsapp") {
+      whereClauses.push("r.source = 'whatsapp'");
     }
 
     if (listingIdParam && /^\d+$/.test(listingIdParam)) {
@@ -282,6 +293,7 @@ export async function handleAdminListReports({
             THEN 'TEN-' || UPPER(SUBSTR(r.reporter_token_hash, 1, 8))
           ELSE 'TEN-' || r.id
         END AS reporter_id,
+        COALESCE(r.source, 'website') AS source,
         r.status,
         r.created_at,
         r.reviewed_at,
@@ -333,6 +345,13 @@ export async function handleAdminListReports({
       `SELECT status, COUNT(*) as cnt FROM listing_reports GROUP BY status`
     ).all();
 
+    const sourceCountsRes = await env.DB.prepare(
+      `SELECT
+         SUM(CASE WHEN COALESCE(source, 'website') != 'whatsapp' THEN 1 ELSE 0 END) AS website_count,
+         SUM(CASE WHEN source = 'whatsapp' THEN 1 ELSE 0 END) AS whatsapp_count
+       FROM listing_reports`
+    ).first();
+
     const listingVisRes = await env.DB.prepare(
       `SELECT
          SUM(CASE WHEN verification_status = 'Hidden' THEN 1 ELSE 0 END) as hidden_listings,
@@ -373,6 +392,11 @@ export async function handleAdminListReports({
         ...statusCounts,
         hiddenListings: Number(listingVisRes?.hidden_listings || 0),
         removedListings: Number(listingVisRes?.removed_listings || 0),
+        sourceCounts: {
+          all: statusCounts.total,
+          website: Number(sourceCountsRes?.website_count || 0),
+          whatsapp: Number(sourceCountsRes?.whatsapp_count || 0),
+        },
       },
     });
   } catch (err: any) {
@@ -393,6 +417,7 @@ export async function handleAdminGetReportDetail({
   }
 
   try {
+    await ensureListingReportsSourceColumn(createD1SharedAdapter(env.DB));
     const report = await env.DB.prepare(
       `SELECT
          r.id,
@@ -406,6 +431,7 @@ export async function handleAdminGetReportDetail({
              THEN 'TEN-' || UPPER(SUBSTR(r.reporter_token_hash, 1, 8))
            ELSE 'TEN-' || r.id
          END AS reporter_id,
+         COALESCE(r.source, 'website') AS source,
          r.status,
          r.created_at,
          r.reviewed_at,
@@ -454,6 +480,7 @@ export async function handleAdminGetReportDetail({
              THEN 'TEN-' || UPPER(SUBSTR(reporter_token_hash, 1, 8))
            ELSE 'TEN-' || id
          END AS reporter_id,
+         COALESCE(source, 'website') AS source,
          status, created_at, reviewed_at, reviewed_by_name, moderation_notes
        FROM listing_reports
        WHERE listing_id = ?

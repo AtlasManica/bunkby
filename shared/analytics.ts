@@ -5,12 +5,18 @@
  */
 
 export type PropertyEventType = "view" | "whatsapp_click" | "phone_click" | "share";
+export type PropertyEventSource = "website" | "whatsapp";
 
 export const SUPPORTED_EVENT_TYPES: readonly PropertyEventType[] = [
   "view",
   "whatsapp_click",
   "phone_click",
   "share",
+] as const;
+
+export const SUPPORTED_EVENT_SOURCES: readonly PropertyEventSource[] = [
+  "website",
+  "whatsapp",
 ] as const;
 
 export const HARARE_OFFSET_MS = 2 * 60 * 60 * 1000; // Africa/Harare is UTC+02:00 year-round (no DST)
@@ -57,12 +63,22 @@ export interface PropertyAnalyticsMetrics {
   city: string;
   status: string;
   totalViews: number;
+  websiteViews: number;
+  whatsappViews: number;
+  whatsappPendingDispatches: number;
+  whatsappFailedDispatches: number;
   uniqueVisitors: number;
   viewsToday: number;
+  websiteViewsToday: number;
+  whatsappViewsToday: number;
   uniqueVisitorsToday: number;
   views7d: number;
+  websiteViews7d: number;
+  whatsappViews7d: number;
   uniqueVisitors7d: number;
   views30d: number;
+  websiteViews30d: number;
+  whatsappViews30d: number;
   uniqueVisitors30d: number;
   whatsappClicks: number;
   whatsappClicksToday: number;
@@ -81,12 +97,22 @@ export interface PropertyAnalyticsMetrics {
 export interface PortfolioAnalyticsSummary {
   propertyCount: number;
   totalViews: number;
+  websiteViews: number;
+  whatsappViews: number;
+  whatsappPendingDispatches: number;
+  whatsappFailedDispatches: number;
   uniqueVisitors: number;
   viewsToday: number;
+  websiteViewsToday: number;
+  whatsappViewsToday: number;
   uniqueVisitorsToday: number;
   views7d: number;
+  websiteViews7d: number;
+  whatsappViews7d: number;
   uniqueVisitors7d: number;
   views30d: number;
+  websiteViews30d: number;
+  whatsappViews30d: number;
   uniqueVisitors30d: number;
   whatsappClicks: number;
   whatsappClicksToday: number;
@@ -161,11 +187,22 @@ export async function ensurePropertyViewEventsTable(db: AnalyticsDbAdapter): Pro
         listing_id INTEGER NOT NULL,
         visitor_id TEXT NOT NULL,
         event_type TEXT NOT NULL CHECK(event_type IN ('view', 'whatsapp_click', 'phone_click', 'share')),
+        source TEXT NOT NULL DEFAULT 'website',
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
       )
     `);
+    const cols = await db.all<{ name: string }>("PRAGMA table_info(property_view_events)");
+    const colNames = cols.map((c) => c.name);
+    if (colNames.length > 0 && !colNames.includes("source")) {
+      await db.run(
+        "ALTER TABLE property_view_events ADD COLUMN source TEXT NOT NULL DEFAULT 'website'"
+      );
+    }
     await db.run(
       "CREATE INDEX IF NOT EXISTS idx_pve_listing_event ON property_view_events(listing_id, event_type, created_at)"
+    );
+    await db.run(
+      "CREATE INDEX IF NOT EXISTS idx_pve_listing_event_source ON property_view_events(listing_id, event_type, source, created_at)"
     );
     await db.run(
       "CREATE INDEX IF NOT EXISTS idx_pve_created_at ON property_view_events(created_at)"
@@ -175,6 +212,51 @@ export async function ensurePropertyViewEventsTable(db: AnalyticsDbAdapter): Pro
     );
   } catch (_) {
     // Table & indexes may already be provisioned in remote D1
+  }
+}
+
+export type WhatsAppDispatchStatus = "pending" | "sent" | "delivered" | "read" | "failed";
+
+export interface MetaWebhookStatusEvent {
+  messageId: string;
+  status: string;
+  recipientId?: string;
+  timestamp?: string;
+  errorDetail?: string;
+}
+
+export async function ensureWhatsAppOutboundDispatchesTable(
+  db: AnalyticsDbAdapter
+): Promise<void> {
+  try {
+    await db.run(`
+      CREATE TABLE IF NOT EXISTS whatsapp_outbound_dispatches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        meta_message_id TEXT UNIQUE,
+        recipient_phone TEXT NOT NULL,
+        visitor_id TEXT NOT NULL,
+        listing_id INTEGER NOT NULL,
+        item_type TEXT NOT NULL DEFAULT 'listing_card',
+        delivery_status TEXT NOT NULL DEFAULT 'pending'
+          CHECK (delivery_status IN ('pending', 'sent', 'delivered', 'read', 'failed')),
+        accepted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        delivered_at DATETIME,
+        read_at DATETIME,
+        failed_at DATETIME,
+        error_detail TEXT,
+        impression_recorded INTEGER NOT NULL DEFAULT 0,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    await db.run(
+      "CREATE INDEX IF NOT EXISTS idx_wa_dispatches_listing_status_created ON whatsapp_outbound_dispatches(listing_id, delivery_status, created_at)"
+    );
+    await db.run(
+      "CREATE INDEX IF NOT EXISTS idx_wa_dispatches_recipient_created ON whatsapp_outbound_dispatches(recipient_phone, created_at)"
+    );
+  } catch (_) {
+    // Table & indexes may already exist in remote D1
   }
 }
 
@@ -250,6 +332,55 @@ export async function resolveAnonymousVisitorId(
   return `anon_${(hash >>> 0).toString(16).padStart(8, "0")}_${Math.floor(Date.now() / 86400000)}`;
 }
 
+/**
+ * Derives a pseudonymous opaque WhatsApp visitor_id using HMAC-SHA256
+ * so raw phone numbers are never stored inside property_view_events.
+ */
+export async function deriveWhatsAppVisitorId(
+  rawPhone: string,
+  secretMaterial?: string
+): Promise<string> {
+  const digits = String(rawPhone || "").replace(/\D/g, "");
+  const canonical =
+    digits.startsWith("0") && digits.length === 10 && digits[1] === "7"
+      ? `263${digits.slice(1)}`
+      : digits.length === 9 && digits.startsWith("7")
+      ? `263${digits}`
+      : digits;
+
+  const secret = (secretMaterial || "").trim() || "bunkby_wa_visitor_key_v1";
+  const enc = new TextEncoder();
+  try {
+    if (typeof crypto !== "undefined" && crypto.subtle) {
+      const key = await crypto.subtle.importKey(
+        "raw",
+        enc.encode(secret),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"]
+      );
+      const sig = await crypto.subtle.sign(
+        "HMAC",
+        key,
+        enc.encode(`wa_visitor_v1:${canonical}`)
+      );
+      const hex = Array.from(new Uint8Array(sig))
+        .slice(0, 16)
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+      return `wa_${hex}`;
+    }
+  } catch (_) {}
+
+  let h = 2166136261;
+  const input = `${secret}:${canonical}`;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `wa_${(h >>> 0).toString(16).padStart(8, "0")}`;
+}
+
 export function normalizePhoneCandidates(rawPhone: string): number[] {
   const digits = String(rawPhone || "").replace(/\D/g, "");
   if (!digits) return [];
@@ -299,6 +430,7 @@ export interface RecordEventResult {
   skippedReason?: string;
   notFound?: boolean;
   eventType?: PropertyEventType;
+  source?: PropertyEventSource;
   listingId?: number;
 }
 
@@ -307,6 +439,8 @@ export async function recordPropertyEvent(
   params: {
     listingId: unknown;
     eventType: unknown;
+    source?: PropertyEventSource;
+    bypassBotCheck?: boolean;
     visitorId?: unknown;
     fallbackEntropy?: string;
     userAgent?: string | null;
@@ -326,7 +460,11 @@ export async function recordPropertyEvent(
     return { recorded: false, skippedReason: "invalid_event_type" };
   }
 
+  const eventSource: PropertyEventSource =
+    params.source === "whatsapp" ? "whatsapp" : "website";
+
   if (
+    !(params.bypassBotCheck && eventSource === "whatsapp") &&
     isAutomatedOrCrawlerTraffic({
       userAgent: params.userAgent,
       isAdminPreview: params.isAdminPreview,
@@ -338,6 +476,7 @@ export async function recordPropertyEvent(
       recorded: false,
       skippedReason: params.isAdminPreview ? "admin_preview" : "bot_or_automated",
       eventType: eventTypeRaw,
+      source: eventSource,
       listingId,
     };
   }
@@ -347,16 +486,27 @@ export async function recordPropertyEvent(
     [listingId]
   );
   if (!listing) {
-    return { recorded: false, notFound: true, listingId, eventType: eventTypeRaw };
+    return {
+      recorded: false,
+      notFound: true,
+      listingId,
+      eventType: eventTypeRaw,
+      source: eventSource,
+    };
   }
 
-  const status = String(listing.verification_status || "Active");
-  if (status === "Hidden" || status === "Removed") {
+  const normalizedStatus = String(listing.verification_status || "Active").trim().toLowerCase();
+  if (
+    normalizedStatus === "delisted" ||
+    normalizedStatus === "hidden" ||
+    normalizedStatus === "removed"
+  ) {
     return {
       recorded: false,
       skippedReason: "listing_unavailable",
       listingId,
       eventType: eventTypeRaw,
+      source: eventSource,
     };
   }
 
@@ -364,7 +514,7 @@ export async function recordPropertyEvent(
 
   const visitorId = await resolveAnonymousVisitorId(
     params.visitorId,
-    params.fallbackEntropy || `${listingId}:${params.userAgent || "unknown"}`
+    params.fallbackEntropy || `${listingId}:${params.userAgent || eventSource}`
   );
   const nowMs = typeof params.nowMs === "number" ? params.nowMs : Date.now();
   const windows = getHarareAnalyticsWindows(nowMs);
@@ -384,6 +534,7 @@ export async function recordPropertyEvent(
         skippedReason: "deduplicated_view",
         listingId,
         eventType: eventTypeRaw,
+        source: eventSource,
       };
     }
   } else {
@@ -401,21 +552,397 @@ export async function recordPropertyEvent(
         skippedReason: "debounced_click",
         listingId,
         eventType: eventTypeRaw,
+        source: eventSource,
       };
     }
   }
 
   await db.run(
-    `INSERT INTO property_view_events (listing_id, visitor_id, event_type, created_at)
-     VALUES (?, ?, ?, ?)`,
-    [listingId, visitorId, eventTypeRaw, windows.nowUtc]
+    `INSERT INTO property_view_events (listing_id, visitor_id, event_type, source, created_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    [listingId, visitorId, eventTypeRaw, eventSource, windows.nowUtc]
   );
 
   return {
     recorded: true,
     listingId,
     eventType: eventTypeRaw,
+    source: eventSource,
   };
+}
+
+/**
+ * Retention Policy for `whatsapp_outbound_dispatches`:
+ * - Pending/sent dispatches (`delivery_status IN ('pending', 'sent') AND impression_recorded = 0`)
+ *   are retained for 14 days so delayed Meta delivery callbacks can still be matched.
+ * - Completed/terminal dispatches (`delivery_status IN ('delivered', 'read', 'failed')`)
+ *   are retained for 30 days to support recent 30-day delivery/failure reporting.
+ *   Historical delivered impressions remain permanently in `property_view_events` (`source = 'whatsapp'`).
+ * - Expired rows (including raw `recipient_phone` PII) are pruned in bounded batches
+ *   (`LIMIT batchSize`) using standard D1/SQLite subqueries, keeping cleanup safe, repeatable, and non-blocking.
+ */
+export const DISPATCH_PENDING_RETENTION_DAYS = 14;
+export const DISPATCH_TERMINAL_RETENTION_DAYS = 30;
+export const DISPATCH_CLEANUP_DEFAULT_BATCH_SIZE = 200;
+
+export function normalizeWhatsAppPhoneForCompare(rawPhone: string | null | undefined): string {
+  const withoutPrefix = String(rawPhone || "")
+    .replace(/^whatsapp:/i, "")
+    .trim();
+  let digits = withoutPrefix.replace(/\D/g, "");
+  if (!digits) return "";
+  if (digits.startsWith("00") && digits.length > 10) {
+    digits = digits.slice(2);
+  }
+  if (digits.startsWith("0") && digits.length === 10 && digits[1] === "7") {
+    return `263${digits.slice(1)}`;
+  }
+  if (digits.length === 9 && digits.startsWith("7")) {
+    return `263${digits}`;
+  }
+  return digits;
+}
+
+function maskPhoneForDiagnostic(rawPhone: string | null | undefined): string {
+  const digits = normalizeWhatsAppPhoneForCompare(rawPhone);
+  if (!digits) return "unknown";
+  if (digits.length <= 6) return "***";
+  return `${digits.slice(0, 4)}***${digits.slice(-3)}`;
+}
+
+export async function cleanupExpiredWhatsAppDispatches(
+  db: AnalyticsDbAdapter,
+  options?: {
+    pendingRetentionDays?: number;
+    terminalRetentionDays?: number;
+    batchSize?: number;
+    nowMs?: number;
+  }
+): Promise<{
+  deletedPendingStale: number;
+  deletedTerminal: number;
+  totalDeleted: number;
+}> {
+  const nowMs = typeof options?.nowMs === "number" ? options.nowMs : Date.now();
+  const pendingDays = Math.max(
+    1,
+    Math.floor(options?.pendingRetentionDays ?? DISPATCH_PENDING_RETENTION_DAYS)
+  );
+  const terminalDays = Math.max(
+    1,
+    Math.floor(options?.terminalRetentionDays ?? DISPATCH_TERMINAL_RETENTION_DAYS)
+  );
+  const batchSize = Math.max(
+    1,
+    Math.min(1000, Math.floor(options?.batchSize ?? DISPATCH_CLEANUP_DEFAULT_BATCH_SIZE))
+  );
+
+  const cutoffPendingUtc = formatSqliteUtcTimestamp(
+    nowMs - pendingDays * 24 * 60 * 60 * 1000
+  );
+  const cutoffTerminalUtc = formatSqliteUtcTimestamp(
+    nowMs - terminalDays * 24 * 60 * 60 * 1000
+  );
+
+  let deletedPendingStale = 0;
+  let deletedTerminal = 0;
+
+  try {
+    const resPending = (await db.run(
+      `DELETE FROM whatsapp_outbound_dispatches
+       WHERE id IN (
+         SELECT id FROM whatsapp_outbound_dispatches
+         WHERE delivery_status IN ('pending', 'sent')
+           AND impression_recorded = 0
+           AND created_at < ?
+         ORDER BY created_at ASC
+         LIMIT ?
+       )`,
+      [cutoffPendingUtc, batchSize]
+    )) as { changes?: number } | void;
+    if (resPending && typeof resPending.changes === "number") {
+      deletedPendingStale = resPending.changes;
+    }
+
+    const remainingBudget = batchSize - deletedPendingStale;
+    if (remainingBudget > 0) {
+      const resTerminal = (await db.run(
+        `DELETE FROM whatsapp_outbound_dispatches
+         WHERE id IN (
+           SELECT id FROM whatsapp_outbound_dispatches
+           WHERE delivery_status IN ('delivered', 'read', 'failed')
+             AND created_at < ?
+           ORDER BY created_at ASC
+           LIMIT ?
+         )`,
+        [cutoffTerminalUtc, remainingBudget]
+      )) as { changes?: number } | void;
+      if (resTerminal && typeof resTerminal.changes === "number") {
+        deletedTerminal = resTerminal.changes;
+      }
+    }
+  } catch (_) {
+    // Non-blocking: ignore if table is absent or temporarily locked
+  }
+
+  return {
+    deletedPendingStale,
+    deletedTerminal,
+    totalDeleted: deletedPendingStale + deletedTerminal,
+  };
+}
+
+/**
+ * Records an outbound WhatsApp listing-card dispatch lifecycle record.
+ * - Never records simulated Express responses (`simulated === true`).
+ * - Never records gallery/header/footer items (`itemType !== "listing_card"`).
+ * - HTTP 200 Meta API acceptance records `delivery_status = 'pending'` ONLY (no impression).
+ * - Actual impressions are recorded later ONLY upon verified Meta `delivered` webhook.
+ */
+export async function recordWhatsAppOutboundDispatch(
+  db: AnalyticsDbAdapter,
+  params: {
+    listingId: unknown;
+    recipientPhone: string;
+    visitorId: string;
+    itemType: string;
+    metaMessageId?: string | null;
+    status: "pending" | "failed";
+    errorDetail?: string | null;
+    simulated?: boolean;
+    nowMs?: number;
+  }
+): Promise<{ recorded: boolean; reason?: string; status?: "pending" | "failed" }> {
+  if (params.simulated) {
+    return { recorded: false, reason: "simulated_send" };
+  }
+  if (params.itemType !== "listing_card") {
+    return { recorded: false, reason: "not_listing_card" };
+  }
+  const listingId = normalizeListingIdParam(params.listingId);
+  if (!listingId) {
+    return { recorded: false, reason: "invalid_listing_id" };
+  }
+
+  const recipient = (
+    normalizeWhatsAppPhoneForCompare(params.recipientPhone) ||
+    String(params.recipientPhone || "").replace(/\D/g, "")
+  ).slice(0, 32);
+  const visitorId = sanitizeVisitorId(params.visitorId) || (await resolveAnonymousVisitorId(params.visitorId, `${listingId}:wa`));
+  const nowMs = typeof params.nowMs === "number" ? params.nowMs : Date.now();
+  const nowUtc = formatSqliteUtcTimestamp(nowMs);
+
+  await ensureWhatsAppOutboundDispatchesTable(db);
+
+  if (params.status === "pending") {
+    const cleanMsgId = String(params.metaMessageId || "").trim();
+    if (!cleanMsgId) {
+      return { recorded: false, reason: "missing_meta_message_id" };
+    }
+    await db.run(
+      `INSERT OR IGNORE INTO whatsapp_outbound_dispatches (
+         meta_message_id, recipient_phone, visitor_id, listing_id, item_type,
+         delivery_status, accepted_at, impression_recorded, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 'listing_card', 'pending', ?, 0, ?, ?)`,
+      [cleanMsgId, recipient, visitorId, listingId, nowUtc, nowUtc, nowUtc]
+    );
+    await cleanupExpiredWhatsAppDispatches(db, { batchSize: 100, nowMs }).catch(() => {});
+    return { recorded: true, status: "pending" };
+  }
+
+  const cleanErr = params.errorDetail ? String(params.errorDetail).slice(0, 300) : null;
+  await db.run(
+    `INSERT INTO whatsapp_outbound_dispatches (
+       meta_message_id, recipient_phone, visitor_id, listing_id, item_type,
+       delivery_status, accepted_at, failed_at, error_detail, impression_recorded, created_at, updated_at
+     ) VALUES (NULL, ?, ?, ?, 'listing_card', 'failed', ?, ?, ?, 0, ?, ?)`,
+    [recipient, visitorId, listingId, nowUtc, nowUtc, cleanErr, nowUtc, nowUtc]
+  );
+  await cleanupExpiredWhatsAppDispatches(db, { batchSize: 100, nowMs }).catch(() => {});
+  return { recorded: true, status: "failed" };
+}
+
+export interface RecipientMismatchDiagnostic {
+  messageIdPrefix: string;
+  status: string;
+  expectedPhoneMasked: string;
+  actualPhoneMasked: string;
+}
+
+/**
+ * Processes verified Meta delivery status webhook events (`sent`, `delivered`, `read`, `failed`).
+ * Only `delivered` for an eligible `listing_card` dispatch whose listing is active
+ * (not Delisted/Hidden/Removed) and whose recipient matches creates a single WhatsApp impression
+ * (`property_view_events`, `source = 'whatsapp'`).
+ * Duplicate `delivered` receipts, `read` receipts, and `failed` receipts never create duplicate impressions.
+ */
+export async function processMetaDeliveryStatusUpdates(
+  db: AnalyticsDbAdapter,
+  statuses: MetaWebhookStatusEvent[],
+  nowMs = Date.now()
+): Promise<{
+  processedCount: number;
+  deliveredImpressionsRecorded: number;
+  sentUpdated: number;
+  readUpdated: number;
+  failedUpdated: number;
+  ignoredCount: number;
+  recipientMismatchCount: number;
+  recipientMismatches: RecipientMismatchDiagnostic[];
+  unavailableSkippedCount: number;
+}> {
+  const summary = {
+    processedCount: 0,
+    deliveredImpressionsRecorded: 0,
+    sentUpdated: 0,
+    readUpdated: 0,
+    failedUpdated: 0,
+    ignoredCount: 0,
+    recipientMismatchCount: 0,
+    recipientMismatches: [] as RecipientMismatchDiagnostic[],
+    unavailableSkippedCount: 0,
+  };
+
+  if (!Array.isArray(statuses) || statuses.length === 0) {
+    return summary;
+  }
+
+  await ensureWhatsAppOutboundDispatchesTable(db);
+  const nowUtc = formatSqliteUtcTimestamp(nowMs);
+
+  for (const st of statuses) {
+    const cleanMsgId = String(st?.messageId || "").trim();
+    const statusLower = String(st?.status || "").toLowerCase().trim();
+    if (!cleanMsgId || !statusLower) {
+      summary.ignoredCount++;
+      continue;
+    }
+
+    const row = await db.first<{
+      id: number;
+      recipient_phone: string;
+      listing_id: number;
+      visitor_id: string;
+      item_type: string;
+      delivery_status: string;
+      impression_recorded: number;
+    }>(
+      `SELECT id, recipient_phone, listing_id, visitor_id, item_type, delivery_status, impression_recorded
+       FROM whatsapp_outbound_dispatches
+       WHERE meta_message_id = ?
+       LIMIT 1`,
+      [cleanMsgId]
+    );
+
+    if (!row) {
+      summary.ignoredCount++;
+      continue;
+    }
+
+    // Validate Meta recipient_id against stored dispatch recipient_phone when provided
+    const callbackRecipientNorm = normalizeWhatsAppPhoneForCompare(st.recipientId);
+    const storedRecipientNorm = normalizeWhatsAppPhoneForCompare(row.recipient_phone);
+    if (
+      callbackRecipientNorm &&
+      storedRecipientNorm &&
+      callbackRecipientNorm !== storedRecipientNorm
+    ) {
+      summary.recipientMismatchCount++;
+      summary.ignoredCount++;
+      summary.recipientMismatches.push({
+        messageIdPrefix: cleanMsgId.slice(0, 16),
+        status: statusLower,
+        expectedPhoneMasked: maskPhoneForDiagnostic(row.recipient_phone),
+        actualPhoneMasked: maskPhoneForDiagnostic(st.recipientId),
+      });
+      continue;
+    }
+
+    summary.processedCount++;
+
+    if (statusLower === "sent") {
+      const res = (await db.run(
+        `UPDATE whatsapp_outbound_dispatches
+         SET delivery_status = 'sent', updated_at = ?
+         WHERE id = ? AND delivery_status = 'pending'`,
+        [nowUtc, row.id]
+      )) as { changes?: number } | void;
+      if (res && typeof res.changes === "number" && res.changes > 0) summary.sentUpdated++;
+    } else if (statusLower === "delivered") {
+      if (row.item_type !== "listing_card") {
+        summary.ignoredCount++;
+        continue;
+      }
+      // Atomic DB claim ensures duplicate 'delivered' webhooks for the same message_id never double-count
+      const claim = (await db.run(
+        `UPDATE whatsapp_outbound_dispatches
+         SET delivery_status = CASE WHEN delivery_status IN ('pending', 'sent') THEN 'delivered' ELSE delivery_status END,
+             delivered_at = COALESCE(delivered_at, ?),
+             impression_recorded = 1,
+             updated_at = ?
+         WHERE id = ? AND item_type = 'listing_card' AND impression_recorded = 0`,
+        [nowUtc, nowUtc, row.id]
+      )) as { changes?: number } | void;
+      if (claim && claim.changes === 1) {
+        const eventRes = await recordPropertyEvent(db, {
+          listingId: Number(row.listing_id),
+          eventType: "view",
+          source: "whatsapp",
+          bypassBotCheck: true,
+          visitorId: row.visitor_id,
+          nowMs,
+        });
+        if (eventRes.recorded) {
+          summary.deliveredImpressionsRecorded++;
+        } else if (eventRes.notFound || eventRes.skippedReason === "listing_unavailable") {
+          summary.unavailableSkippedCount++;
+          summary.ignoredCount++;
+          const skipTag = eventRes.notFound ? "skipped:not_found" : "skipped:listing_unavailable";
+          try {
+            await db.run(
+              `UPDATE whatsapp_outbound_dispatches
+               SET impression_recorded = 0,
+                   error_detail = COALESCE(error_detail, ?),
+                   updated_at = ?
+               WHERE id = ?`,
+              [skipTag, nowUtc, row.id]
+            );
+          } catch (_) {}
+        }
+      }
+    } else if (statusLower === "read") {
+      // A read receipt updates read state only and NEVER creates another impression
+      const res = (await db.run(
+        `UPDATE whatsapp_outbound_dispatches
+         SET read_at = COALESCE(read_at, ?),
+             delivery_status = CASE WHEN delivery_status IN ('pending', 'sent', 'delivered') THEN 'read' ELSE delivery_status END,
+             updated_at = ?
+         WHERE id = ?`,
+        [nowUtc, nowUtc, row.id]
+      )) as { changes?: number } | void;
+      if (res && typeof res.changes === "number" && res.changes > 0) summary.readUpdated++;
+    } else if (statusLower === "failed") {
+      const errDetail = st.errorDetail ? String(st.errorDetail).slice(0, 300) : null;
+      const res = (await db.run(
+        `UPDATE whatsapp_outbound_dispatches
+         SET delivery_status = CASE WHEN impression_recorded = 0 THEN 'failed' ELSE delivery_status END,
+             failed_at = COALESCE(failed_at, ?),
+             error_detail = COALESCE(?, error_detail),
+             updated_at = ?
+         WHERE id = ?`,
+        [nowUtc, errDetail, nowUtc, row.id]
+      )) as { changes?: number } | void;
+      if (res && typeof res.changes === "number" && res.changes > 0) summary.failedUpdated++;
+    } else {
+      summary.ignoredCount++;
+    }
+  }
+
+  if (summary.processedCount > 0) {
+    await cleanupExpiredWhatsAppDispatches(db, { batchSize: 100, nowMs }).catch(() => {});
+  }
+
+  return summary;
 }
 
 function createZeroPropertyMetrics(listing: any): PropertyAnalyticsMetrics {
@@ -426,12 +953,22 @@ function createZeroPropertyMetrics(listing: any): PropertyAnalyticsMetrics {
     city: String(listing.city || ""),
     status: String(listing.verification_status || "Active"),
     totalViews: 0,
+    websiteViews: 0,
+    whatsappViews: 0,
+    whatsappPendingDispatches: 0,
+    whatsappFailedDispatches: 0,
     uniqueVisitors: 0,
     viewsToday: 0,
+    websiteViewsToday: 0,
+    whatsappViewsToday: 0,
     uniqueVisitorsToday: 0,
     views7d: 0,
+    websiteViews7d: 0,
+    whatsappViews7d: 0,
     uniqueVisitors7d: 0,
     views30d: 0,
+    websiteViews30d: 0,
+    whatsappViews30d: 0,
     uniqueVisitors30d: 0,
     whatsappClicks: 0,
     whatsappClicksToday: 0,
@@ -452,12 +989,22 @@ function createZeroPortfolioSummary(propertyCount = 0): PortfolioAnalyticsSummar
   return {
     propertyCount,
     totalViews: 0,
+    websiteViews: 0,
+    whatsappViews: 0,
+    whatsappPendingDispatches: 0,
+    whatsappFailedDispatches: 0,
     uniqueVisitors: 0,
     viewsToday: 0,
+    websiteViewsToday: 0,
+    whatsappViewsToday: 0,
     uniqueVisitorsToday: 0,
     views7d: 0,
+    websiteViews7d: 0,
+    whatsappViews7d: 0,
     uniqueVisitors7d: 0,
     views30d: 0,
+    websiteViews30d: 0,
+    whatsappViews30d: 0,
     uniqueVisitors30d: 0,
     whatsappClicks: 0,
     whatsappClicksToday: 0,
@@ -571,17 +1118,26 @@ export async function getLandlordAnalytics(
   const summary = createZeroPortfolioSummary(ownedListings.length);
 
   try {
+    await ensurePropertyViewEventsTable(db);
     const idPlaceholders = listingIds.map(() => "?").join(", ");
     const perListingSql = `
       SELECT
         listing_id,
         SUM(CASE WHEN event_type = 'view' THEN 1 ELSE 0 END) AS total_views,
+        SUM(CASE WHEN event_type = 'view' AND COALESCE(source, 'website') != 'whatsapp' THEN 1 ELSE 0 END) AS website_views,
+        SUM(CASE WHEN event_type = 'view' AND source = 'whatsapp' THEN 1 ELSE 0 END) AS whatsapp_views,
         COUNT(DISTINCT CASE WHEN event_type = 'view' THEN visitor_id END) AS unique_visitors,
         SUM(CASE WHEN event_type = 'view' AND created_at >= ? THEN 1 ELSE 0 END) AS views_today,
+        SUM(CASE WHEN event_type = 'view' AND COALESCE(source, 'website') != 'whatsapp' AND created_at >= ? THEN 1 ELSE 0 END) AS website_views_today,
+        SUM(CASE WHEN event_type = 'view' AND source = 'whatsapp' AND created_at >= ? THEN 1 ELSE 0 END) AS whatsapp_views_today,
         COUNT(DISTINCT CASE WHEN event_type = 'view' AND created_at >= ? THEN visitor_id END) AS unique_visitors_today,
         SUM(CASE WHEN event_type = 'view' AND created_at >= ? THEN 1 ELSE 0 END) AS views_7d,
+        SUM(CASE WHEN event_type = 'view' AND COALESCE(source, 'website') != 'whatsapp' AND created_at >= ? THEN 1 ELSE 0 END) AS website_views_7d,
+        SUM(CASE WHEN event_type = 'view' AND source = 'whatsapp' AND created_at >= ? THEN 1 ELSE 0 END) AS whatsapp_views_7d,
         COUNT(DISTINCT CASE WHEN event_type = 'view' AND created_at >= ? THEN visitor_id END) AS unique_visitors_7d,
         SUM(CASE WHEN event_type = 'view' AND created_at >= ? THEN 1 ELSE 0 END) AS views_30d,
+        SUM(CASE WHEN event_type = 'view' AND COALESCE(source, 'website') != 'whatsapp' AND created_at >= ? THEN 1 ELSE 0 END) AS website_views_30d,
+        SUM(CASE WHEN event_type = 'view' AND source = 'whatsapp' AND created_at >= ? THEN 1 ELSE 0 END) AS whatsapp_views_30d,
         COUNT(DISTINCT CASE WHEN event_type = 'view' AND created_at >= ? THEN visitor_id END) AS unique_visitors_30d,
         SUM(CASE WHEN event_type = 'whatsapp_click' THEN 1 ELSE 0 END) AS whatsapp_clicks,
         SUM(CASE WHEN event_type = 'whatsapp_click' AND created_at >= ? THEN 1 ELSE 0 END) AS whatsapp_clicks_today,
@@ -603,8 +1159,14 @@ export async function getLandlordAnalytics(
     const windowParams = [
       windows.todayStartUtc,
       windows.todayStartUtc,
+      windows.todayStartUtc,
+      windows.todayStartUtc,
       windows.last7dStartUtc,
       windows.last7dStartUtc,
+      windows.last7dStartUtc,
+      windows.last7dStartUtc,
+      windows.last30dStartUtc,
+      windows.last30dStartUtc,
       windows.last30dStartUtc,
       windows.last30dStartUtc,
       windows.todayStartUtc,
@@ -625,12 +1187,20 @@ export async function getLandlordAnalytics(
       const m = metricsMap.get(Number(r.listing_id));
       if (!m) continue;
       m.totalViews = Number(r.total_views || 0);
+      m.websiteViews = Number(r.website_views || 0);
+      m.whatsappViews = Number(r.whatsapp_views || 0);
       m.uniqueVisitors = Number(r.unique_visitors || 0);
       m.viewsToday = Number(r.views_today || 0);
+      m.websiteViewsToday = Number(r.website_views_today || 0);
+      m.whatsappViewsToday = Number(r.whatsapp_views_today || 0);
       m.uniqueVisitorsToday = Number(r.unique_visitors_today || 0);
       m.views7d = Number(r.views_7d || 0);
+      m.websiteViews7d = Number(r.website_views_7d || 0);
+      m.whatsappViews7d = Number(r.whatsapp_views_7d || 0);
       m.uniqueVisitors7d = Number(r.unique_visitors_7d || 0);
       m.views30d = Number(r.views_30d || 0);
+      m.websiteViews30d = Number(r.website_views_30d || 0);
+      m.whatsappViews30d = Number(r.whatsapp_views_30d || 0);
       m.uniqueVisitors30d = Number(r.unique_visitors_30d || 0);
       m.whatsappClicks = Number(r.whatsapp_clicks || 0);
       m.whatsappClicksToday = Number(r.whatsapp_clicks_today || 0);
@@ -646,9 +1216,17 @@ export async function getLandlordAnalytics(
       m.shares30d = Number(r.shares_30d || 0);
 
       summary.totalViews += m.totalViews;
+      summary.websiteViews += m.websiteViews;
+      summary.whatsappViews += m.whatsappViews;
       summary.viewsToday += m.viewsToday;
+      summary.websiteViewsToday += m.websiteViewsToday;
+      summary.whatsappViewsToday += m.whatsappViewsToday;
       summary.views7d += m.views7d;
+      summary.websiteViews7d += m.websiteViews7d;
+      summary.whatsappViews7d += m.whatsappViews7d;
       summary.views30d += m.views30d;
+      summary.websiteViews30d += m.websiteViews30d;
+      summary.whatsappViews30d += m.whatsappViews30d;
       summary.whatsappClicks += m.whatsappClicks;
       summary.whatsappClicksToday += m.whatsappClicksToday;
       summary.whatsappClicks7d += m.whatsappClicks7d;
@@ -683,6 +1261,31 @@ export async function getLandlordAnalytics(
     }
   } catch (_) {
     // Gracefully return zero metrics if property_view_events is empty or unavailable
+  }
+
+  try {
+    await ensureWhatsAppOutboundDispatchesTable(db);
+    const idPlaceholders = listingIds.map(() => "?").join(", ");
+    const dispatchRows = await db.all<any>(
+      `SELECT
+         listing_id,
+         SUM(CASE WHEN delivery_status IN ('pending', 'sent') AND impression_recorded = 0 THEN 1 ELSE 0 END) AS pending_dispatches,
+         SUM(CASE WHEN delivery_status = 'failed' THEN 1 ELSE 0 END) AS failed_dispatches
+       FROM whatsapp_outbound_dispatches
+       WHERE item_type = 'listing_card' AND listing_id IN (${idPlaceholders})
+       GROUP BY listing_id`,
+      listingIds
+    );
+    for (const r of dispatchRows) {
+      const m = metricsMap.get(Number(r.listing_id));
+      if (!m) continue;
+      m.whatsappPendingDispatches = Number(r.pending_dispatches || 0);
+      m.whatsappFailedDispatches = Number(r.failed_dispatches || 0);
+      summary.whatsappPendingDispatches += m.whatsappPendingDispatches;
+      summary.whatsappFailedDispatches += m.whatsappFailedDispatches;
+    }
+  } catch (_) {
+    // Gracefully return zero dispatch counts if table is unavailable
   }
 
   return {
@@ -790,7 +1393,7 @@ export function parseWhatsAppAnalyticsCommand(
     return { kind: "PROPERTY_HELP" };
   }
 
-  const propMatch = clean.match(/^(?:property\s+stats|property\s+report|stats|analytics|report)\s+#?(\d+)$/);
+  const propMatch = clean.match(/^(?:property\s+stats|property\s+report|stats|analytics)\s+#?(\d+)$/);
   if (propMatch) {
     const id = normalizeListingIdParam(propMatch[1]);
     if (id) return { kind: "PROPERTY", listingId: id };
@@ -889,7 +1492,7 @@ export function formatWhatsAppPropertyReport(
 
   const todayBlock =
     `Today:\n` +
-    `- Views: ${prop.viewsToday}\n` +
+    `- Total Views: ${prop.viewsToday} (Web: ${prop.websiteViewsToday} | WhatsApp: ${prop.whatsappViewsToday})\n` +
     `- Unique visitors: ${prop.uniqueVisitorsToday}\n` +
     `- WhatsApp clicks: ${prop.whatsappClicksToday}\n` +
     `- Phone clicks: ${prop.phoneClicksToday}\n` +
@@ -897,7 +1500,7 @@ export function formatWhatsAppPropertyReport(
 
   const weeklyBlock =
     `Last 7 days:\n` +
-    `- Views: ${prop.views7d}\n` +
+    `- Total Views: ${prop.views7d} (Web: ${prop.websiteViews7d} | WhatsApp: ${prop.whatsappViews7d})\n` +
     `- Unique visitors: ${prop.uniqueVisitors7d}\n` +
     `- WhatsApp clicks: ${prop.whatsappClicks7d}\n` +
     `- Phone clicks: ${prop.phoneClicks7d}\n` +
@@ -905,13 +1508,16 @@ export function formatWhatsAppPropertyReport(
 
   const monthlyBlock =
     `Last 30 days:\n` +
-    `- Views: ${prop.views30d}\n` +
+    `- Total Views: ${prop.views30d} (Web: ${prop.websiteViews30d} | WhatsApp: ${prop.whatsappViews30d})\n` +
     `- Unique visitors: ${prop.uniqueVisitors30d}\n` +
     `- WhatsApp clicks: ${prop.whatsappClicks30d}\n` +
     `- Phone clicks: ${prop.phoneClicks30d}\n` +
     `- Shares: ${prop.shares30d}`;
 
-  const allTimeLine = `All-time total: ${prop.totalViews} views (${prop.uniqueVisitors} unique visitors)`;
+  const allTimeLine =
+    `All-time total: ${prop.totalViews} views ` +
+    `(Website: ${prop.websiteViews} | WhatsApp delivered: ${prop.whatsappViews} | ${prop.uniqueVisitors} unique visitors)\n` +
+    `WhatsApp dispatches: ${prop.whatsappViews} delivered | ${prop.whatsappPendingDispatches} pending | ${prop.whatsappFailedDispatches} failed`;
 
   if (focus === "TODAY") {
     return `${header}\n\n${todayBlock}\n\n${allTimeLine}`;
@@ -947,7 +1553,7 @@ export function formatWhatsAppPortfolioReport(
 
   const todayBlock =
     `Today:\n` +
-    `- Views: ${summary.viewsToday}\n` +
+    `- Total Views: ${summary.viewsToday} (Web: ${summary.websiteViewsToday} | WhatsApp: ${summary.whatsappViewsToday})\n` +
     `- Unique visitors: ${summary.uniqueVisitorsToday}\n` +
     `- WhatsApp clicks: ${summary.whatsappClicksToday}\n` +
     `- Phone clicks: ${summary.phoneClicksToday}\n` +
@@ -955,7 +1561,7 @@ export function formatWhatsAppPortfolioReport(
 
   const weeklyBlock =
     `Last 7 days:\n` +
-    `- Views: ${summary.views7d}\n` +
+    `- Total Views: ${summary.views7d} (Web: ${summary.websiteViews7d} | WhatsApp: ${summary.whatsappViews7d})\n` +
     `- Unique visitors: ${summary.uniqueVisitors7d}\n` +
     `- WhatsApp clicks: ${summary.whatsappClicks7d}\n` +
     `- Phone clicks: ${summary.phoneClicks7d}\n` +
@@ -963,7 +1569,7 @@ export function formatWhatsAppPortfolioReport(
 
   const monthlyBlock =
     `Last 30 days:\n` +
-    `- Views: ${summary.views30d}\n` +
+    `- Total Views: ${summary.views30d} (Web: ${summary.websiteViews30d} | WhatsApp: ${summary.whatsappViews30d})\n` +
     `- Unique visitors: ${summary.uniqueVisitors30d}\n` +
     `- WhatsApp clicks: ${summary.whatsappClicks30d}\n` +
     `- Phone clicks: ${summary.phoneClicks30d}\n` +
@@ -973,22 +1579,29 @@ export function formatWhatsAppPortfolioReport(
   for (const p of properties.slice(0, 8)) {
     const periodViews =
       focus === "TODAY" ? p.viewsToday : focus === "WEEKLY" ? p.views7d : focus === "MONTHLY" ? p.views30d : p.totalViews;
-    propLines += `- *#${p.listingId}* ${p.title}: ${periodViews} views, ${p.whatsappClicks} WA, ${p.phoneClicks} calls\n`;
+    const periodWeb =
+      focus === "TODAY" ? p.websiteViewsToday : focus === "WEEKLY" ? p.websiteViews7d : focus === "MONTHLY" ? p.websiteViews30d : p.websiteViews;
+    const periodWa =
+      focus === "TODAY" ? p.whatsappViewsToday : focus === "WEEKLY" ? p.whatsappViews7d : focus === "MONTHLY" ? p.whatsappViews30d : p.whatsappViews;
+    propLines += `- *#${p.listingId}* ${p.title}: ${periodViews} views (Web ${periodWeb} / WA ${periodWa}), ${p.whatsappClicks} WA clicks, ${p.phoneClicks} calls\n`;
   }
   propLines += `\nReply *PROPERTY STATS [ID]* (e.g. *PROPERTY STATS ${properties[0].listingId}*) for a single property breakdown.`;
 
+  const dispatchLine = `WhatsApp dispatches: ${summary.whatsappViews} delivered | ${summary.whatsappPendingDispatches} pending | ${summary.whatsappFailedDispatches} failed`;
+
   if (focus === "TODAY") {
-    return `${header}\n\n${todayBlock}\n\n${propLines}`;
+    return `${header}\n\n${todayBlock}\n\n${dispatchLine}\n\n${propLines}`;
   }
   if (focus === "WEEKLY") {
-    return `${header}\n\n${weeklyBlock}\n\n${propLines}`;
+    return `${header}\n\n${weeklyBlock}\n\n${dispatchLine}\n\n${propLines}`;
   }
   if (focus === "MONTHLY") {
-    return `${header}\n\n${monthlyBlock}\n\n${propLines}`;
+    return `${header}\n\n${monthlyBlock}\n\n${dispatchLine}\n\n${propLines}`;
   }
 
   return (
     `${header}\n\n${todayBlock}\n\n${weeklyBlock}\n\n${monthlyBlock}\n\n` +
-    `All-time total: ${summary.totalViews} views (${summary.uniqueVisitors} unique visitors)\n\n${propLines}`
+    `All-time total: ${summary.totalViews} views (Website: ${summary.websiteViews} | WhatsApp delivered: ${summary.whatsappViews} | ${summary.uniqueVisitors} unique visitors)\n` +
+    `${dispatchLine}\n\n${propLines}`
   );
 }

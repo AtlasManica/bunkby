@@ -1,5 +1,6 @@
 import { normalizeListingRow, isListingAvailable } from "../../../../shared/seoData";
 import { createD1AnalyticsAdapter, getPublicListingViewCounts } from "../../../../shared/analytics";
+import { isModerationLockedStatus, resolveListingCategory } from "../../../../shared/listingStatus";
 import { getAuthenticatedLandlord, jsonError } from "../../../_lib/security";
 
 export async function onRequestGet({ env, params }: { env: any; params: { id: string } }) {
@@ -69,12 +70,32 @@ export async function onRequestGet({ env, params }: { env: any; params: { id: st
 export async function onRequestPut({ request, env, params }: { request: Request; env: any; params: any }) {
   try {
     const id = params.id;
-    const body = await request.json();
+    let body: any;
+    try {
+      body = await request.json();
+    } catch {
+      return jsonError("Invalid JSON request body.", 400);
+    }
+
     const {
-      title, suburb, price, image_url, landmark, city, deposit, property_type, tenant_type, rent_cycle, contact_method, contact_phone, amenities,
-      category, business_name, businessName, is_premium, isPremium, listing_tier, listingTier, verification_status, status
-    } = body;
-    
+      title,
+      suburb,
+      price,
+      image_url,
+      landmark,
+      city,
+      deposit,
+      property_type,
+      tenant_type,
+      rent_cycle,
+      contact_method,
+      contact_phone,
+      amenities,
+      category,
+      business_name,
+      businessName,
+    } = body || {};
+
     // Server-side ownership / existence check
     const existingListing = await env.DB.prepare("SELECT * FROM listings WHERE id = ?").bind(id).first();
     if (!existingListing) {
@@ -85,38 +106,97 @@ export async function onRequestPut({ request, env, params }: { request: Request;
     if (!requester) {
       return jsonError("Unauthorized: Valid landlord authentication token is required.", 401);
     }
-    if (existingListing.landlord_id && requester.id !== existingListing.landlord_id && !requester.isAdmin) {
+    const ownsListing =
+      existingListing.landlord_id !== null &&
+      existingListing.landlord_id !== undefined &&
+      Number(requester.id) === Number(existingListing.landlord_id);
+    if (!ownsListing && !requester.isAdmin) {
       return jsonError("Forbidden: You do not have permission to modify another landlord's listing.", 403);
     }
 
-    const resolvedCategory = category || (["Lodge / Guesthouse", "Hotel", "Lodge", "Guesthouse", "Bed & Breakfast"].includes(property_type) ? "hospitality" : "residential");
-    const resolvedBusinessName = business_name || businessName || null;
-    const resolvedIsPremium = (is_premium !== undefined ? is_premium : isPremium) ? 1 : 0;
-    const resolvedTier = listing_tier || listingTier || (resolvedIsPremium ? "paid" : "free");
-    const isModeratedLocked =
-      !requester.isAdmin &&
-      (existingListing.verification_status === "Hidden" || existingListing.verification_status === "Removed");
-    const resolvedStatus = isModeratedLocked
-      ? existingListing.verification_status
-      : verification_status || status || existingListing.verification_status || 'Active';
+    if (!requester.isAdmin && isModerationLockedStatus(existingListing.verification_status)) {
+      return jsonError(
+        `Forbidden: This listing is currently ${String(existingListing.verification_status).toLowerCase()} by BunkBy moderation and cannot be modified without administrator review.`,
+        403
+      );
+    }
+
+    const resolvedTitle =
+      title !== undefined ? String(title).trim() : String(existingListing.title || "").trim();
+    const resolvedSuburb =
+      suburb !== undefined ? String(suburb).trim() : String(existingListing.suburb || "").trim();
+    const resolvedPrice =
+      price !== undefined && price !== null && String(price).trim() !== ""
+        ? Number(price)
+        : Number(existingListing.price);
+
+    if (!resolvedTitle || !resolvedSuburb) {
+      return jsonError("Property title and suburb are required.", 400);
+    }
+    if (!Number.isFinite(resolvedPrice) || resolvedPrice < 0) {
+      return jsonError("Please provide a valid non-negative price.", 400);
+    }
+
+    const resolvedCategory = resolveListingCategory({
+      category,
+      propertyType: property_type !== undefined ? property_type : existingListing.property_type,
+      tenantType: tenant_type !== undefined ? tenant_type : existingListing.tenant_type,
+      existingCategory: existingListing.category,
+    });
+    const resolvedBusinessName =
+      business_name !== undefined || businessName !== undefined
+        ? business_name || businessName || null
+        : existingListing.business_name || null;
+    const resolvedImageUrl =
+      typeof image_url === "string" && image_url.trim().length > 0
+        ? image_url.trim()
+        : existingListing.image_url || null;
 
     // Stringify amenities if it's an array for SQLite text storage
-    const amenitiesStr = typeof amenities === "string" ? amenities : JSON.stringify(amenities || []);
+    const amenitiesStr =
+      amenities === undefined
+        ? existingListing.amenities || "[]"
+        : typeof amenities === "string"
+          ? amenities
+          : JSON.stringify(amenities || []);
 
+    // Protected fields (verification_status, is_premium, listing_tier, expiry_date, landlord_id)
+    // are intentionally excluded from ordinary editing so Expired/Rented/Delisted/Hidden/Removed
+    // listings cannot be reactivated or promoted through PUT /api/rooms/:id.
     await env.DB.prepare(`
       UPDATE listings SET
         title = ?, suburb = ?, price = ?, image_url = ?, landmark = ?, city = ?, deposit = ?, property_type = ?, tenant_type = ?, rent_cycle = ?, contact_method = ?, contact_phone = ?, amenities = ?,
-        category = ?, business_name = ?, is_premium = ?, listing_tier = ?, verification_status = ?
+        category = ?, business_name = ?
       WHERE id = ?
     `).bind(
-      title, suburb, Number(price), image_url || null, landmark || null, city || null, Number(deposit || 0), 
-      property_type || null, tenant_type || null, rent_cycle || 'Month', 
-      contact_method || null, contact_phone || null, amenitiesStr,
-      resolvedCategory, resolvedBusinessName, resolvedIsPremium, resolvedTier, resolvedStatus,
+      resolvedTitle,
+      resolvedSuburb,
+      resolvedPrice,
+      resolvedImageUrl,
+      landmark !== undefined ? landmark || null : existingListing.landmark || null,
+      city !== undefined ? city || null : existingListing.city || null,
+      deposit !== undefined ? Number(deposit || 0) : Number(existingListing.deposit || 0),
+      property_type !== undefined ? property_type || null : existingListing.property_type || null,
+      tenant_type !== undefined ? tenant_type || null : existingListing.tenant_type || null,
+      rent_cycle !== undefined ? rent_cycle || "Month" : existingListing.rent_cycle || "Month",
+      contact_method !== undefined ? contact_method || null : existingListing.contact_method || null,
+      contact_phone !== undefined ? contact_phone || null : existingListing.contact_phone || null,
+      amenitiesStr,
+      resolvedCategory,
+      resolvedBusinessName,
       id
     ).run();
 
-    return new Response(JSON.stringify({ success: true }), { headers: { "Content-Type": "application/json" } });
+    return new Response(
+      JSON.stringify({
+        success: true,
+        status: existingListing.verification_status,
+        isPremium: Boolean(existingListing.is_premium),
+        listingTier: existingListing.listing_tier || "free",
+        expiryDate: existingListing.expiry_date || null,
+      }),
+      { headers: { "Content-Type": "application/json" } }
+    );
   } catch (error: any) {
     return new Response(JSON.stringify({ error: error.message }), { status: 500, headers: { "Content-Type": "application/json" } });
   }
@@ -134,14 +214,15 @@ export async function onRequestDelete({ request, env, params }: { request: Reque
     if (!requester) {
       return jsonError("Unauthorized: Valid landlord authentication token is required.", 401);
     }
-    if (existingListing.landlord_id && requester.id !== existingListing.landlord_id && !requester.isAdmin) {
+    const ownsListing =
+      existingListing.landlord_id !== null &&
+      existingListing.landlord_id !== undefined &&
+      Number(requester.id) === Number(existingListing.landlord_id);
+    if (!ownsListing && !requester.isAdmin) {
       return jsonError("Forbidden: You do not have permission to delete another landlord's listing.", 403);
     }
 
-    if (
-      !requester.isAdmin &&
-      (existingListing.verification_status === "Hidden" || existingListing.verification_status === "Removed")
-    ) {
+    if (!requester.isAdmin && isModerationLockedStatus(existingListing.verification_status)) {
       return jsonError(
         `Forbidden: This listing is currently ${String(existingListing.verification_status).toLowerCase()} by BunkBy moderation and cannot be deleted without administrator review.`,
         403

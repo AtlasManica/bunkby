@@ -3,6 +3,7 @@ import {
   jsonError,
   jsonOk,
 } from "../../../_lib/security";
+import { resolveToggleStatusTarget } from "../../../../shared/listingStatus";
 
 export async function onRequestPost({
   request,
@@ -16,7 +17,7 @@ export async function onRequestPost({
   try {
     const id = params.id;
     const listing: any = await env.DB.prepare(
-      "SELECT id, landlord_id, verification_status FROM listings WHERE id = ?"
+      "SELECT id, landlord_id, verification_status, expiry_date FROM listings WHERE id = ?"
     )
       .bind(id)
       .first();
@@ -25,44 +26,49 @@ export async function onRequestPost({
       return jsonError("Listing not found", 404);
     }
 
-    const requester = await getAuthenticatedLandlord(request, env);
+    let bodyToken: unknown;
+    try {
+      const parsedBody: any = await request.clone().json();
+      bodyToken = parsedBody?.token;
+    } catch (_) {}
+
+    const requester = await getAuthenticatedLandlord(request, env, bodyToken);
     if (!requester) {
       return jsonError(
         "Unauthorized: Valid landlord authentication token is required.",
         401
       );
     }
-    if (
-      listing.landlord_id &&
-      requester.id !== Number(listing.landlord_id) &&
-      !requester.isAdmin
-    ) {
+    const ownsListing =
+      listing.landlord_id !== null &&
+      listing.landlord_id !== undefined &&
+      Number(requester.id) === Number(listing.landlord_id);
+    if (!ownsListing && !requester.isAdmin) {
       return jsonError(
         "Forbidden: You do not have permission to modify this listing.",
         403
       );
     }
 
-    if (
-      !requester.isAdmin &&
-      (listing.verification_status === "Hidden" ||
-        listing.verification_status === "Removed")
-    ) {
+    const transition = resolveToggleStatusTarget({
+      currentStatus: listing.verification_status,
+      expiryDate: listing.expiry_date,
+      isAdmin: requester.isAdmin,
+    });
+    if (!transition.allowed || !transition.nextStatus) {
       return jsonError(
-        `This listing is currently ${listing.verification_status.toLowerCase()} by BunkBy moderation and cannot be reactivated without administrator review.`,
-        403
+        transition.error || "Status transition not permitted.",
+        transition.statusCode || 403
       );
     }
 
-    const nextStatus =
-      listing.verification_status === "Active" ? "Delisted" : "Active";
     await env.DB.prepare(
       "UPDATE listings SET verification_status = ? WHERE id = ?"
     )
-      .bind(nextStatus, id)
+      .bind(transition.nextStatus, id)
       .run();
 
-    return jsonOk({ success: true, status: nextStatus });
+    return jsonOk({ success: true, status: transition.nextStatus });
   } catch (error: any) {
     return jsonError(error?.message || "Failed to toggle listing status.", 500);
   }

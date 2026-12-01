@@ -1,40 +1,12 @@
 import crypto from "crypto";
 import type { Database } from "better-sqlite3";
+import { getLandlordPhoneIdCandidates } from "../shared/auth";
+
+export { getLandlordPhoneIdCandidates };
 
 export const PIN_RESET_EXPIRY_MINUTES = 10;
 export const PIN_RESET_MAX_ATTEMPTS = 5;
 export const PIN_RESET_MAX_REQUESTS_PER_HOUR = 5;
-
-/**
- * Generates candidate numeric landlord IDs for Zimbabwean and international phone formats
- * so accounts registered as `0773043376` (stored as 773043376) and WhatsApp E.164
- * `263773043376` resolve consistently.
- */
-export function getLandlordPhoneIdCandidates(rawPhone: string): number[] {
-  const digits = String(rawPhone || "").replace(/\D/g, "");
-  if (!digits) return [];
-
-  const candidates: number[] = [];
-  const pushUnique = (val: number) => {
-    if (Number.isSafeInteger(val) && val >= 1000000 && !candidates.includes(val)) {
-      candidates.push(val);
-    }
-  };
-
-  pushUnique(Number(digits));
-
-  // Zimbabwe E.164 (263 + 9 digits) <-> local 9-digit numeric ID (leading 0 stripped)
-  if (digits.startsWith("263") && digits.length === 12) {
-    pushUnique(Number(digits.slice(3)));
-  } else if (digits.startsWith("0") && digits.length === 10 && digits[1] === "7") {
-    pushUnique(Number(digits.slice(1)));
-    pushUnique(Number(`263${digits.slice(1)}`));
-  } else if (digits.length === 9 && digits.startsWith("7")) {
-    pushUnique(Number(`263${digits}`));
-  }
-
-  return candidates;
-}
 
 export function findLandlordByPhoneSync(db: Database, rawPhone: string): any | null {
   const candidates = getLandlordPhoneIdCandidates(rawPhone);

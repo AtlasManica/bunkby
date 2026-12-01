@@ -3,6 +3,40 @@
  * Compatible with Cloudflare Pages Functions (Workers runtime) and Node.js 22+
  */
 
+import {
+  SharedDbAdapter,
+  AuthenticatedLandlordSession,
+  constantTimeEqual,
+  createLandlordSession,
+  establishWhatsAppLandlordSession,
+  findLandlordByPhone as sharedFindLandlordByPhone,
+  getActiveWhatsAppLandlordSession,
+  getLandlordPhoneIdCandidates,
+  hashPinPbkdf2,
+  needsPinHashUpgrade,
+  resolveSessionSealingConfig,
+  resolveSessionSealingSecret,
+  revokeAllLandlordSessions,
+  revokeLandlordSessionByToken,
+  validateLandlordSessionByToken,
+  verifyPinCrossRuntime,
+  type WhatsAppSessionDiagnostic,
+} from "../../shared/auth";
+
+export {
+  createLandlordSession,
+  establishWhatsAppLandlordSession,
+  getActiveWhatsAppLandlordSession,
+  getLandlordPhoneIdCandidates,
+  hashPinPbkdf2,
+  needsPinHashUpgrade,
+  resolveSessionSealingConfig,
+  resolveSessionSealingSecret,
+  revokeAllLandlordSessions,
+  revokeLandlordSessionByToken,
+};
+export type { AuthenticatedLandlordSession, WhatsAppSessionDiagnostic };
+
 const textEncoder = new TextEncoder();
 
 // Ephemeral fallback secret per worker/process instance when REPORT_HASH_SECRET env var is unset
@@ -22,23 +56,39 @@ function bytesToHex(bytes: Uint8Array): string {
     .join("");
 }
 
-function hexToBytes(hex: string): Uint8Array {
-  const clean = hex.trim();
-  const len = Math.floor(clean.length / 2);
-  const out = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+export function createD1SharedAdapter(d1: any): SharedDbAdapter {
+  if (
+    d1 &&
+    typeof d1.first === "function" &&
+    typeof d1.all === "function" &&
+    typeof d1.run === "function" &&
+    typeof d1.prepare !== "function"
+  ) {
+    return d1 as SharedDbAdapter;
   }
-  return out;
-}
-
-function constantTimeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-  return diff === 0;
+  return {
+    async first<T = any>(sql: string, params: any[] = []): Promise<T | null> {
+      const stmt = d1.prepare(sql);
+      const bound = params.length > 0 ? stmt.bind(...params) : stmt;
+      const row = await bound.first();
+      return (row as T) ?? null;
+    },
+    async all<T = any>(sql: string, params: any[] = []): Promise<T[]> {
+      const stmt = d1.prepare(sql);
+      const bound = params.length > 0 ? stmt.bind(...params) : stmt;
+      const res = await bound.all();
+      return ((res?.results || []) as T[]) ?? [];
+    },
+    async run(sql: string, params: any[] = []) {
+      const stmt = d1.prepare(sql);
+      const bound = params.length > 0 ? stmt.bind(...params) : stmt;
+      const res = await bound.run();
+      return {
+        changes: typeof res?.meta?.changes === "number" ? res.meta.changes : undefined,
+        lastRowId: typeof res?.meta?.last_row_id === "number" ? res.meta.last_row_id : undefined,
+      };
+    },
+  };
 }
 
 export async function computeKeyedHash(
@@ -79,57 +129,11 @@ export function getClientIpFromRequest(request: Request): string {
   return "unknown";
 }
 
-export async function hashPinPbkdf2(pin: string, existingSaltHex?: string): Promise<string> {
-  const clean = String(pin).trim();
-  const saltBytes = existingSaltHex
-    ? hexToBytes(existingSaltHex)
-    : crypto.getRandomValues(new Uint8Array(16));
-  const saltHex = existingSaltHex || bytesToHex(saltBytes);
-
-  const keyMaterial = await crypto.subtle.importKey(
-    "raw",
-    textEncoder.encode(clean),
-    "PBKDF2",
-    false,
-    ["deriveBits"]
-  );
-
-  const derived = await crypto.subtle.deriveBits(
-    {
-      name: "PBKDF2",
-      salt: saltBytes as unknown as BufferSource,
-      iterations: 100000,
-      hash: "SHA-256",
-    },
-    keyMaterial,
-    256
-  );
-
-  return `pbkdf2:${saltHex}:${bytesToHex(new Uint8Array(derived))}`;
-}
-
 export async function verifyPinWebCrypto(
   candidatePin: string,
   storedHashOrPin: string | null | undefined
 ): Promise<boolean> {
-  if (!storedHashOrPin) return false;
-  const cleanCandidate = String(candidatePin).trim();
-  const stored = String(storedHashOrPin).trim();
-
-  if (stored.startsWith("pbkdf2:")) {
-    const parts = stored.split(":");
-    if (parts.length !== 3) return false;
-    const candidateHash = await hashPinPbkdf2(cleanCandidate, parts[1]);
-    return constantTimeEqual(candidateHash, stored);
-  }
-
-  if (stored.startsWith("scrypt:")) {
-    // scrypt hashes created by Node.js server.ts cannot be re-derived cleanly without node:crypto,
-    // so only treat as non-matching unless exact pbkdf2/plaintext match.
-    return false;
-  }
-
-  return constantTimeEqual(cleanCandidate, stored);
+  return verifyPinCrossRuntime(candidatePin, storedHashOrPin);
 }
 
 export interface AuthenticatedLandlord {
@@ -137,6 +141,7 @@ export interface AuthenticatedLandlord {
   name: string;
   verificationStatus: string;
   isAdmin: boolean;
+  sessionId?: number;
 }
 
 export async function ensureLandlordAuthColumns(db: any): Promise<void> {
@@ -183,21 +188,24 @@ export async function getAuthenticatedLandlord(
   if (!token) return null;
 
   await ensureLandlordAuthColumns(env.DB);
-  const landlord = await env.DB.prepare(
-    "SELECT id, full_name, verification_status FROM landlords WHERE auth_token = ?"
-  )
-    .bind(token)
-    .first();
+  const adapter = createD1SharedAdapter(env.DB);
+  const session = await validateLandlordSessionByToken(adapter, token, {
+    expectedType: "web",
+    touch: true,
+  });
 
-  if (!landlord) return null;
-  const verificationStatus = String(landlord.verification_status || "pending").toLowerCase().trim();
-  const isAdmin = verificationStatus === "admin";
+  if (!session) return null;
+  const status = session.verificationStatus.toLowerCase().trim();
+  if (status === "suspended" || status === "banned" || status === "removed") {
+    return null;
+  }
 
   return {
-    id: Number(landlord.id),
-    name: String(landlord.full_name || ""),
-    verificationStatus: String(landlord.verification_status || "pending"),
-    isAdmin,
+    id: session.id,
+    name: session.name,
+    verificationStatus: session.verificationStatus,
+    isAdmin: session.isAdmin,
+    sessionId: session.sessionId,
   };
 }
 
@@ -261,44 +269,9 @@ export const PIN_RESET_EXPIRY_MINUTES = 10;
 export const PIN_RESET_MAX_ATTEMPTS = 5;
 export const PIN_RESET_MAX_REQUESTS_PER_HOUR = 5;
 
-/**
- * Generates candidate numeric landlord IDs for Zimbabwean and international phone formats
- * so accounts registered as `0773043376` (stored as 773043376) and WhatsApp E.164
- * `263773043376` resolve consistently.
- */
-export function getLandlordPhoneIdCandidates(rawPhone: string): number[] {
-  const digits = String(rawPhone || "").replace(/\D/g, "");
-  if (!digits) return [];
-
-  const candidates: number[] = [];
-  const pushUnique = (val: number) => {
-    if (Number.isSafeInteger(val) && val >= 1000000 && !candidates.includes(val)) {
-      candidates.push(val);
-    }
-  };
-
-  pushUnique(Number(digits));
-
-  if (digits.startsWith("263") && digits.length === 12) {
-    pushUnique(Number(digits.slice(3)));
-  } else if (digits.startsWith("0") && digits.length === 10 && digits[1] === "7") {
-    pushUnique(Number(digits.slice(1)));
-    pushUnique(Number(`263${digits.slice(1)}`));
-  } else if (digits.length === 9 && digits.startsWith("7")) {
-    pushUnique(Number(`263${digits}`));
-  }
-
-  return candidates;
-}
-
 export async function findLandlordByPhone(db: any, rawPhone: string): Promise<any | null> {
   if (!db) return null;
-  const candidates = getLandlordPhoneIdCandidates(rawPhone);
-  for (const id of candidates) {
-    const row = await db.prepare("SELECT * FROM landlords WHERE id = ?").bind(id).first();
-    if (row) return row;
-  }
-  return null;
+  return sharedFindLandlordByPhone(createD1SharedAdapter(db), rawPhone);
 }
 
 export async function ensureLandlordPinResetTable(db: any): Promise<void> {
@@ -530,4 +503,3 @@ export async function verifyAndConsumeLandlordPinResetCode(
 
   return { ok: true };
 }
-

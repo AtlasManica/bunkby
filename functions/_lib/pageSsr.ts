@@ -3,6 +3,10 @@ import {
   normalizeListingRow,
   isListingAvailable,
 } from "../../shared/seoData";
+import {
+  compareListingsNewest,
+  publicActiveListingSqlWhere,
+} from "../../shared/listingSearch";
 import { injectSeoIntoHtml, isCrawlerUserAgent } from "../../shared/seoHtml";
 
 export async function queryAllAvailableListings(env: any): Promise<any[]> {
@@ -15,30 +19,15 @@ export async function queryAllAvailableListings(env: any): Promise<any[]> {
         landlords.verification_status as landlordVerificationStatus
       FROM listings
       LEFT JOIN landlords ON listings.landlord_id = landlords.id
-      WHERE listings.verification_status IN ('Active', 'verified')
-      ORDER BY COALESCE(listings.is_premium, 0) DESC, listings.created_at DESC, listings.id DESC
+      WHERE ${publicActiveListingSqlWhere("listings")}
+      ORDER BY listings.created_at DESC, listings.id DESC
     `).all();
     return (results || [])
       .map(normalizeListingRow)
-      .filter((l: any) => l && isListingAvailable(l));
+      .filter((l: any) => l && isListingAvailable(l))
+      .sort(compareListingsNewest);
   } catch {
-    try {
-      const { results } = await env.DB.prepare(`
-        SELECT
-          listings.*,
-          landlords.full_name as landlordName,
-          landlords.verification_status as landlordVerificationStatus
-        FROM listings
-        LEFT JOIN landlords ON listings.landlord_id = landlords.id
-        WHERE listings.verification_status IN ('Active', 'verified')
-        ORDER BY listings.created_at DESC, listings.id DESC
-      `).all();
-      return (results || [])
-        .map(normalizeListingRow)
-        .filter((l: any) => l && isListingAvailable(l));
-    } catch {
-      return [];
-    }
+    return [];
   }
 }
 

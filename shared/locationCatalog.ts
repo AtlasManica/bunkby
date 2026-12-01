@@ -1685,19 +1685,38 @@ export function resolveListingLocation(listing: any): {
   };
 }
 
+export function parseCatalogUtcTimestampMs(value: unknown): number {
+  if (typeof value === "number") return Number.isFinite(value) ? value : Number.NaN;
+  if (value instanceof Date) return value.getTime();
+  const str = String(value ?? "").trim();
+  if (!str) return Number.NaN;
+  const sqliteMatch = str.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/);
+  if (sqliteMatch) {
+    return Date.parse(`${sqliteMatch[1]}T${sqliteMatch[2]}Z`);
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+    return Date.parse(`${str}T00:00:00Z`);
+  }
+  return Date.parse(str);
+}
+
 /**
  * Shared availability check predicate (mirrors seoData.isListingAvailable without circular import).
  */
 export function isCatalogListingAvailable(listing: any, nowMs: number = Date.now()): boolean {
   if (!listing) return false;
-  const rawStatus = String(listing.status || listing.verification_status || "Active").trim();
-  if (rawStatus !== "Active" && rawStatus !== "verified") {
+  const rawVal = listing.status ?? listing.verification_status;
+  const rawStatus =
+    rawVal === undefined || rawVal === null || String(rawVal).trim() === ""
+      ? "active"
+      : String(rawVal).trim().toLowerCase();
+  if (rawStatus !== "active" && rawStatus !== "verified") {
     return false;
   }
   const expiryDate = listing.expiryDate || listing.expiry_date;
   if (expiryDate) {
-    const expMs = Date.parse(String(expiryDate));
-    if (!Number.isNaN(expMs) && expMs < nowMs) {
+    const expMs = parseCatalogUtcTimestampMs(expiryDate);
+    if (!Number.isNaN(expMs) && expMs <= nowMs) {
       return false;
     }
   }

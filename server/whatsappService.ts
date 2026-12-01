@@ -1,4 +1,13 @@
 import type { Database } from "better-sqlite3";
+import type { MetaWebhookStatusEvent } from "../shared/analytics";
+import {
+  DEFAULT_WHATSAPP_SEARCH_PAGE_SIZE,
+  executeHardenedListingSearch,
+  NormalizedRentCycle,
+  parseNaturalLanguageSearchQuery,
+  publicActiveListingSqlWhere,
+  UnifiedSearchFilters,
+} from "../shared/listingSearch";
 
 export interface WhatsAppMessagePayload {
   messaging_product: "whatsapp";
@@ -58,20 +67,29 @@ export interface ParsedWhatsAppInput {
   mediaId?: string;
   mimeType?: string;
   isStatusUpdate?: boolean;
+  statuses?: MetaWebhookStatusEvent[];
 }
 
-export const SEARCH_PAGE_SIZE = 5;
+export const SEARCH_PAGE_SIZE = DEFAULT_WHATSAPP_SEARCH_PAGE_SIZE;
 
 export interface SearchFilters {
   category?: "residential" | "hospitality" | "commercial" | "student" | "all";
   city?: string;
+  citySlug?: string;
   suburb?: string;
+  suburbSlug?: string;
+  inferredParentCity?: string;
+  provinceSlug?: string;
   propertyType?: string;
   minPrice?: number;
   maxPrice?: number;
+  priceCycle?: NormalizedRentCycle;
   amenities?: string[];
+  keywords?: string[];
   rawQuery?: string;
+  cleanLocationQuery?: string;
   offset?: number;
+  cursorTier?: number;
   cursorIsPremium?: number;
   cursorCreatedAt?: string;
   cursorId?: number;
@@ -82,11 +100,14 @@ export interface PaginatedSearchResult {
   results: any[];
   totalMatching: number;
   nextCursor: {
+    tier: number;
     is_premium: number;
     created_at: string;
     id: number;
   } | null;
   hasMore: boolean;
+  usedCityFallback?: boolean;
+  fallbackCityName?: string;
 }
 
 /**
@@ -99,20 +120,44 @@ export function parseIncomingWhatsAppWebhook(
 ): ParsedWhatsAppInput | null {
   if (!body) return null;
 
-  // Meta Cloud API structure: entry[0].changes[0].value
+  // Meta Cloud API structure: entry[].changes[].value
   if (body.entry && Array.isArray(body.entry)) {
-    const change = body.entry[0]?.changes?.[0]?.value;
-    if (!change) return null;
+    const collectedStatuses: MetaWebhookStatusEvent[] = [];
+    for (const entryItem of body.entry) {
+      if (!Array.isArray(entryItem?.changes)) continue;
+      for (const ch of entryItem.changes) {
+        const val = ch?.value;
+        if (val?.statuses && Array.isArray(val.statuses)) {
+          for (const st of val.statuses) {
+            if (!st) continue;
+            const errObj = Array.isArray(st.errors) ? st.errors[0] : undefined;
+            const errDetail = errObj
+              ? `Meta Code ${errObj.code || "ERR"}: ${errObj.title || errObj.message || "Delivery failed"}`
+              : undefined;
+            collectedStatuses.push({
+              messageId: String(st.id || "").trim(),
+              status: String(st.status || "").trim(),
+              recipientId: st.recipient_id ? String(st.recipient_id).trim() : "",
+              timestamp: st.timestamp ? String(st.timestamp) : undefined,
+              errorDetail: errDetail,
+            });
+          }
+        }
+      }
+    }
 
-    // Check if this is a message delivery/read status update
-    if (change.statuses && Array.isArray(change.statuses) && change.statuses.length > 0) {
+    if (collectedStatuses.length > 0) {
       return {
-        phone: change.statuses[0].recipient_id || "",
+        phone: collectedStatuses[0].recipientId || "",
         type: "unknown",
         text: "",
-        isStatusUpdate: true
+        isStatusUpdate: true,
+        statuses: collectedStatuses,
       };
     }
+
+    const change = body.entry[0]?.changes?.[0]?.value;
+    if (!change) return null;
 
     const contact = change.contacts?.[0];
     const message = change.messages?.[0];
@@ -182,420 +227,64 @@ export function parseIncomingWhatsAppWebhook(
   return null;
 }
 
-/**
- * Deterministic Natural Language Search Parser
- * Extracts city, suburb, category, price range, property type, and amenities
- * without needing an LLM dependency.
- */
-const ZIM_CITIES = [
-  "Harare", "Bulawayo", "Chitungwiza", "Mutare", "Gweru", 
-  "Kwekwe", "Kadoma", "Masvingo", "Victoria Falls", "Chinhoyi", "Marondera"
-];
-
-const COMMON_SUBURBS = [
-  // Harare
-  "Avonlea", "Avondale", "Belvedere", "Mount Pleasant", "Mt Pleasant", "Avenues", "Braeside", 
-  "Mabelreign", "Marlborough", "Borrowdale", "Eastlea", "Greendale", "Highlands",
-  "Hatfield", "Waterfalls", "Westgate", "Madokero", "Bluffhill", "Mbare",
-  "Highfield", "Glen View", "Budiriro", "Warren Park", "Dzivarasekwa", "Kambuzuma",
-  "CBD", "Msasa", "Chitungwiza", "Norton", "Ruwa",
-  // Bulawayo
-  "Suburbs", "Kumalo", "Hillside", "Bradfield", "Famona", "Woodville", "Matsheumhlope",
-  "Khumalo", "Burnside", "Morningside", "Selborne Park", "Luveve", "Nkulumane", "Belmont", "Cowdray Park",
-  // Gweru
-  "Senga", "Southdowns", "Lundi Park", "Daylesford",
-  // Mutare
-  "Murambi", "Palmerstone", "Fairbridge Park", "Chikanga", "Dangamvura",
-  // Victoria Falls
-  "Chinotimba", "Aerodrome"
-];
-
-const PROPERTY_TYPES_KEYWORDS: Record<string, string> = {
-  "single student room": "Single Student Room",
-  "shared student room": "Shared Student Room",
-  "student hostel": "Student Hostel",
-  "boarding house": "Boarding House",
-  "boarding": "Boarding House",
-  "hostel": "Student Hostel",
-  "hostels": "Student Hostel",
-  "single room": "Single Room",
-  "bed-sitter": "Bed-sitter",
-  "bedsitter": "Bed-sitter",
-  "cottage": "Cottage",
-  "cottages": "Cottage",
-  "townhouse": "Townhouse / Cluster",
-  "cluster": "Townhouse / Cluster",
-  "apartment": "Apartment / Flat",
-  "apartments": "Apartment / Flat",
-  "flat": "Apartment / Flat",
-  "flats": "Apartment / Flat",
-  "full house": "Full house",
-  "house sale": "House Sale",
-  "lodge / guesthouse": "Lodge / Guesthouse",
-  "lodge": "Lodge",
-  "lodges": "Lodge",
-  "guesthouse": "Guesthouse",
-  "guesthouses": "Guesthouse",
-  "guest house": "Guesthouse",
-  "hotel": "Hotel",
-  "hotels": "Hotel",
-  "b&b": "Bed & Breakfast",
-  "bed and breakfast": "Bed & Breakfast",
-  "bed & breakfast": "Bed & Breakfast",
-  "retail shop": "Shop",
-  "retail shops": "Shop",
-  "storefront": "Shop",
-  "storefronts": "Shop",
-  "shop": "Shop",
-  "shops": "Shop",
-  "warehouse": "Warehouse",
-  "warehouses": "Warehouse",
-  "storage": "Warehouse",
-  "market stall": "Table",
-  "market stalls": "Table",
-  "flea market": "Table",
-  "stall": "Table",
-  "stalls": "Table",
-  "booth": "Table",
-  "booths": "Table",
-  "table": "Table",
-  "tables": "Table",
-  "office space": "Commercial",
-  "office suite": "Commercial",
-  "offices": "Commercial",
-  "office": "Commercial",
-  "commercial": "Commercial"
-};
-
-const AMENITY_KEYWORDS: Record<string, string> = {
-  "wifi": "Wifi / Internet",
-  "wi-fi": "Wifi / Internet",
-  "internet": "Wifi / Internet",
-  "solar": "Solar Power Backup",
-  "borehole": "Borehole Water",
-  "water": "Borehole Water",
-  "ensuite": "Ensuite",
-  "en-suite": "Ensuite",
-  "own bathroom": "Ensuite",
-  "generator": "Generator Backup",
-  "pool": "Swimming Pool",
-  "swimming": "Swimming Pool",
-  "breakfast": "Breakfast Included",
-  "parking": "Secure Parking",
-  "security": "Walled & Gated"
-};
-
 export function parseNaturalLanguageQuery(query: string): SearchFilters {
-  const clean = query.trim();
-  const lower = clean.toLowerCase();
-
-  const filters: SearchFilters = {
-    rawQuery: clean,
-    category: "all"
-  };
-
-  // 1. Detect Category
-  const commercialMatches = ["commercial", "shop", "shops", "retail", "storefront", "office", "offices", "warehouse", "warehouses", "market stall", "stall", "booth", "table", "tables"];
-  const studentMatches = ["student accommodation", "student hostel", "boarding house", "single student", "shared student", "student", "hostel", "hostels", "boarding", "campus"];
-  const hospitalityMatches = ["lodge", "guesthouse", "guest house", "hotel", "b&b", "bed & breakfast", "bed and breakfast", "night", "per night", "hospitality"];
-  const residentialMatches = ["cottage", "single room", "2 rooms", "3 rooms", "bed-sitter", "bedsitter", "flat", "apartment", "townhouse", "cluster", "full house", "monthly", "residential"];
-
-  let commScore = 0;
-  let studScore = 0;
-  let hospScore = 0;
-  let resScore = 0;
-
-  for (const w of commercialMatches) {
-    if (new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(lower)) commScore++;
-  }
-  for (const w of studentMatches) {
-    if (new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(lower)) studScore++;
-  }
-  for (const w of hospitalityMatches) {
-    if (new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(lower)) hospScore++;
-  }
-  for (const w of residentialMatches) {
-    if (new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(lower)) resScore++;
-  }
-
-  const maxScore = Math.max(commScore, studScore, hospScore, resScore);
-  if (maxScore > 0) {
-    if (commScore === maxScore) {
-      filters.category = "commercial";
-    } else if (studScore === maxScore) {
-      filters.category = "student";
-    } else if (hospScore === maxScore) {
-      filters.category = "hospitality";
-    } else {
-      filters.category = "residential";
-    }
-  }
-
-  // 2. Detect City
-  for (const city of ZIM_CITIES) {
-    const regex = new RegExp(`\\b${city.toLowerCase()}\\b`, "i");
-    if (regex.test(lower)) {
-      filters.city = city;
-      break;
-    }
-  }
-
-  // 3. Detect Suburb
-  for (const sub of COMMON_SUBURBS) {
-    const regex = new RegExp(`\\b${sub.toLowerCase()}\\b`, "i");
-    if (regex.test(lower)) {
-      filters.suburb = sub;
-      break;
-    }
-  }
-
-  // 4. Detect Price Constraints
-  // e.g. "under $300", "under 200", "<= 150", "below 250", "max 180"
-  const underMatch = lower.match(/(?:under|below|less than|max|up to|<|=<|<=)\s*\$?\s*(\d+)/i);
-  if (underMatch && underMatch[1]) {
-    filters.maxPrice = parseInt(underMatch[1], 10);
-  }
-
-  // e.g. "above $100", "from 150", "min 80", "> 50"
-  const aboveMatch = lower.match(/(?:above|from|more than|min|at least|>|>=)\s*\$?\s*(\d+)/i);
-  if (aboveMatch && aboveMatch[1]) {
-    filters.minPrice = parseInt(aboveMatch[1], 10);
-  }
-
-  // e.g. "around $100", "about 120"
-  const aroundMatch = lower.match(/(?:around|about|approx|approximately)\s*\$?\s*(\d+)/i);
-  if (aroundMatch && aroundMatch[1] && !filters.maxPrice && !filters.minPrice) {
-    const target = parseInt(aroundMatch[1], 10);
-    filters.minPrice = Math.max(0, Math.floor(target * 0.7));
-    filters.maxPrice = Math.ceil(target * 1.3);
-  }
-
-  // e.g. standalone "$120" or "120 usd"
-  if (!filters.maxPrice && !filters.minPrice) {
-    const standAlonePrice = lower.match(/\$\s*(\d+)/i) || lower.match(/(\d+)\s*(?:usd|dollars)/i);
-    if (standAlonePrice && standAlonePrice[1]) {
-      filters.maxPrice = parseInt(standAlonePrice[1], 10);
-    }
-  }
-
-  // 5. Detect Property Type
-  for (const [key, val] of Object.entries(PROPERTY_TYPES_KEYWORDS)) {
-    const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const regex = new RegExp(`\\b${escapedKey}\\b`, "i");
-    if (regex.test(lower)) {
-      // Avoid treating generic word "commercial" as an exclusive subtype unless "office" is mentioned
-      if (key === "commercial" && !/\boffice/i.test(lower)) {
-        continue;
-      }
-      filters.propertyType = val;
-      if (["Shop", "Warehouse", "Table", "Commercial"].includes(val)) {
-        filters.category = "commercial";
-      } else if (["Student Hostel", "Boarding House", "Single Student Room", "Shared Student Room"].includes(val)) {
-        filters.category = "student";
-      } else if (["Lodge", "Lodge / Guesthouse", "Guesthouse", "Hotel", "Bed & Breakfast"].includes(val)) {
-        filters.category = "hospitality";
-      }
-      break;
-    }
-  }
-
-  // 6. Detect Amenities
-  const foundAmenities: string[] = [];
-  for (const [key, val] of Object.entries(AMENITY_KEYWORDS)) {
-    const regex = new RegExp(`\\b${key}\\b`, "i");
-    if (regex.test(lower)) {
-      if (!foundAmenities.includes(val)) {
-        foundAmenities.push(val);
-      }
-    }
-  }
-  if (foundAmenities.length > 0) {
-    filters.amenities = foundAmenities;
-  }
-
-  return filters;
+  return parseNaturalLanguageSearchQuery(query);
 }
 
 /**
- * Shared SQL WHERE clause builder for both COUNT(*) and paginated SELECT queries.
- */
-function buildSearchWhereClause(filters: SearchFilters): { whereSql: string; params: any[] } {
-  const conditions: string[] = [
-    "listings.verification_status != 'Delisted'",
-    "COALESCE(listings.verification_status, 'Active') NOT IN ('Hidden', 'Removed')",
-  ];
-  const params: any[] = [];
-
-  // Category filter (strictly prevents commercial/student/hospitality from leaking into residential)
-  if (filters.category && filters.category !== "all") {
-    if (filters.category === "commercial") {
-      conditions.push("(listings.category = 'commercial' OR listings.property_type IN ('Commercial', 'Shop', 'Warehouse', 'Table', 'Office'))");
-    } else if (filters.category === "student") {
-      conditions.push("(listings.category = 'student' OR listings.tenant_type = 'Student' OR listings.property_type IN ('Student Hostel', 'Boarding House', 'Single Student Room', 'Shared Student Room'))");
-    } else if (filters.category === "hospitality") {
-      conditions.push("(listings.category = 'hospitality' OR listings.property_type IN ('Lodge / Guesthouse', 'Hotel', 'Lodge', 'Guesthouse', 'Guest House', 'Bed & Breakfast', 'Short-Stay Apartment'))");
-    } else if (filters.category === "residential") {
-      conditions.push("(listings.category = 'residential' OR ((listings.category IS NULL OR trim(listings.category) = '') AND listings.property_type NOT IN ('Lodge / Guesthouse', 'Hotel', 'Lodge', 'Guesthouse', 'Guest House', 'Bed & Breakfast', 'Short-Stay Apartment', 'Commercial', 'Shop', 'Warehouse', 'Table', 'Office', 'Student Hostel', 'Boarding House', 'Single Student Room', 'Shared Student Room')))");
-    } else {
-      conditions.push("listings.category = ?");
-      params.push(filters.category);
-    }
-  }
-
-  // City filter
-  if (filters.city) {
-    conditions.push("listings.city LIKE ?");
-    params.push(`%${filters.city}%`);
-  }
-
-  // Suburb filter (treat "Mount Pleasant" and "Mt Pleasant" as equivalent)
-  if (filters.suburb) {
-    const subLower = filters.suburb.toLowerCase();
-    if (subLower === "mount pleasant" || subLower === "mt pleasant") {
-      conditions.push("(listings.suburb LIKE '%Mt Pleasant%' OR listings.suburb LIKE '%Mount Pleasant%' OR listings.title LIKE '%Mt Pleasant%' OR listings.title LIKE '%Mount Pleasant%')");
-    } else {
-      conditions.push("listings.suburb LIKE ?");
-      params.push(`%${filters.suburb}%`);
-    }
-  }
-
-  // Property Type filter (with canonical commercial/hospitality alias awareness)
-  if (filters.propertyType && filters.propertyType.toLowerCase() !== "all") {
-    if (filters.propertyType === "Commercial") {
-      conditions.push("(listings.property_type = 'Commercial' OR listings.property_type = 'Office' OR listings.property_type LIKE '%Office%')");
-    } else if (filters.propertyType === "Table") {
-      conditions.push("(listings.property_type = 'Table' OR listings.property_type LIKE '%Table%' OR listings.property_type LIKE '%Stall%')");
-    } else if (filters.propertyType === "Guesthouse") {
-      conditions.push("(listings.property_type = 'Guesthouse' OR listings.property_type = 'Guest House' OR listings.property_type = 'Lodge / Guesthouse')");
-    } else {
-      conditions.push("listings.property_type LIKE ?");
-      params.push(`%${filters.propertyType}%`);
-    }
-  }
-
-  // Price filters
-  if (filters.maxPrice !== undefined) {
-    conditions.push("listings.price <= ?");
-    params.push(filters.maxPrice);
-  }
-  if (filters.minPrice !== undefined) {
-    conditions.push("listings.price >= ?");
-    params.push(filters.minPrice);
-  }
-
-  // Amenity search: look inside JSON text
-  if (filters.amenities && filters.amenities.length > 0) {
-    for (const am of filters.amenities) {
-      conditions.push("listings.amenities LIKE ?");
-      params.push(`%${am}%`);
-    }
-  }
-
-  // Fallback: If no suburb/city/propertyType extracted, clean generic nationwide/filler words before keyword matching
-  if (!filters.suburb && !filters.city && !filters.propertyType && filters.rawQuery) {
-    const cleanTokens = filters.rawQuery
-      .replace(/\b(search|find|show|looking for|room in|house in|all|available|across|zimbabwe|zim|anywhere|any|locations?|properties|property|places|listings|accommodation|rentals?|spaces?)\b/gi, " ")
-      .replace(/\b(in|at|near|around|for|with|across)\b/gi, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-
-    if (cleanTokens && cleanTokens.length >= 2) {
-      conditions.push("(listings.suburb LIKE ? OR listings.title LIKE ? OR listings.landmark LIKE ? OR listings.city LIKE ?)");
-      params.push(`%${cleanTokens}%`, `%${cleanTokens}%`, `%${cleanTokens}%`, `%${cleanTokens}%`);
-    }
-  }
-
-  return {
-    whereSql: conditions.join(" AND "),
-    params
-  };
-}
-
-/**
- * Scalable database-level paginated search returning at most `SEARCH_PAGE_SIZE` (5) listings per call.
- * Uses SQL COUNT(*) + deterministic ORDER BY (is_premium DESC, created_at DESC, id DESC) + keyset cursor / OFFSET.
+ * Hardened database-backed paginated search returning at most `SEARCH_PAGE_SIZE` (5) listings per call.
+ * Enforces mandatory Active/verified + non-expired eligibility, rent-cycle-aware budget matching,
+ * suburb-prioritized location hierarchy without parent-city bleed, and deterministic UTC + id DESC ordering.
  */
 export function searchListingsPaginated(
   db: Database,
   filters: SearchFilters,
-  pageSize = SEARCH_PAGE_SIZE
+  pageSize = SEARCH_PAGE_SIZE,
+  options?: { allowCityFallbackOnEmptySuburb?: boolean; nowMs?: number }
 ): PaginatedSearchResult {
   const safeLimit = Math.max(1, Math.min(pageSize, SEARCH_PAGE_SIZE));
-  const { whereSql, params } = buildSearchWhereClause(filters);
 
   try {
-    const countRow = db
-      .prepare(`SELECT COUNT(*) as total FROM listings WHERE ${whereSql}`)
-      .get(...params) as any;
-    const totalMatching = Number(countRow?.total) || 0;
-
-    if (totalMatching === 0) {
-      return { results: [], totalMatching: 0, nextCursor: null, hasMore: false };
-    }
-
-    const pageConditions = [whereSql];
-    const pageParams = [...params];
-
-    // Deduplicate previously sent IDs in this search session
-    if (filters.excludeIds && filters.excludeIds.length > 0) {
-      const cleanIds = filters.excludeIds.filter(id => Number.isInteger(id) && id > 0);
-      if (cleanIds.length > 0) {
-        pageConditions.push(`listings.id NOT IN (${cleanIds.map(() => "?").join(", ")})`);
-        pageParams.push(...cleanIds);
-      }
-    }
-
-    const useCursor = Boolean(filters.cursorCreatedAt && filters.cursorId !== undefined);
-    if (useCursor) {
-      const cPrem = Number(filters.cursorIsPremium ?? 0);
-      const cCreated = String(filters.cursorCreatedAt);
-      const cId = Number(filters.cursorId);
-      pageConditions.push(
-        "(COALESCE(listings.is_premium, 0) < ? OR (COALESCE(listings.is_premium, 0) = ? AND (listings.created_at < ? OR (listings.created_at = ? AND listings.id < ?))))"
-      );
-      pageParams.push(cPrem, cPrem, cCreated, cCreated, cId);
-    }
-
-    const offset = useCursor ? 0 : Math.max(0, Number(filters.offset || 0));
-
-    const sql = `
-      SELECT 
-        listings.*, 
-        landlords.full_name as landlord_name
+    const rawRows = db
+      .prepare(
+        `
+      SELECT
+        listings.*,
+        landlords.full_name as landlord_name,
+        landlords.verification_status as landlordVerificationStatus
       FROM listings
       LEFT JOIN landlords ON listings.landlord_id = landlords.id
-      WHERE ${pageConditions.join(" AND ")}
-      ORDER BY COALESCE(listings.is_premium, 0) DESC, listings.created_at DESC, listings.id DESC
-      LIMIT ? OFFSET ?
-    `;
+      WHERE ${publicActiveListingSqlWhere("listings")}
+      ORDER BY listings.created_at DESC, listings.id DESC
+    `
+      )
+      .all() as any[];
 
-    pageParams.push(safeLimit, offset);
-    const rows = db.prepare(sql).all(...pageParams) as any[];
-    const mapped = rows.map((r: any) => ({
-      ...r,
-      amenities: typeof r.amenities === "string" ? JSON.parse(r.amenities || "[]") : (r.amenities || []),
-      is_premium: Boolean(r.is_premium)
-    }));
+    const unifiedFilters: UnifiedSearchFilters = {
+      ...filters,
+      cursorTier: filters.cursorTier ?? (filters.cursorIsPremium ? Number(filters.cursorIsPremium) : undefined),
+    };
 
-    const lastRow = mapped.length > 0 ? mapped[mapped.length - 1] : null;
-    const nextCursor = lastRow
-      ? {
-          is_premium: lastRow.is_premium ? 1 : 0,
-          created_at: String(lastRow.created_at || ""),
-          id: Number(lastRow.id)
-        }
-      : null;
-
-    const deliveredUpTo = useCursor
-      ? (filters.excludeIds?.length || 0) + mapped.length
-      : offset + mapped.length;
-    const hasMore = mapped.length === safeLimit && deliveredUpTo < totalMatching;
+    const res = executeHardenedListingSearch(rawRows, unifiedFilters, {
+      pageSize: safeLimit,
+      nowMs: options?.nowMs,
+      allowCityFallbackOnEmptySuburb: options?.allowCityFallbackOnEmptySuburb ?? true,
+    });
 
     return {
-      results: mapped,
-      totalMatching,
-      nextCursor,
-      hasMore
+      results: res.results,
+      totalMatching: res.totalMatching,
+      nextCursor: res.nextCursor
+        ? {
+            tier: res.nextCursor.tier,
+            is_premium: res.nextCursor.tier,
+            created_at: res.nextCursor.created_at,
+            id: res.nextCursor.id,
+          }
+        : null,
+      hasMore: res.hasMore,
+      usedCityFallback: res.usedCityFallback,
+      fallbackCityName: res.fallbackCityName,
     };
   } catch (err) {
     console.error("Error executing searchListingsPaginated:", err);
@@ -1012,7 +701,8 @@ export function buildListingCard(
   if (validPhotos.length > 1) {
     footerText += `📸 *Gallery:* ${validPhotos.length} photos available (reply *photos ${listing.id}* to view all here!)\n`;
   }
-  footerText += `🔗 *Full Gallery & Details:* ${listingUrl}`;
+  footerText += `🔗 *Full Gallery & Details:* ${listingUrl}\n`;
+  footerText += `🚩 *Report issue:* Reply *REPORT ${listing.id}*`;
 
   let caption = `${headerText}${extraSection}${footerText}`;
   if (photoUrl && caption.length > 1020) {
@@ -1238,7 +928,7 @@ export async function sendWhatsAppMessage(
       };
     }
 
-    console.log(`[WhatsApp Outbound Delivered] Meta API accepted message for ${sanitizedRecipient}, ID: ${data.messages?.[0]?.id || "acknowledged"}`);
+    console.log(`[WhatsApp Outbound Accepted] Meta API accepted message for ${sanitizedRecipient}, ID: ${data.messages?.[0]?.id || "acknowledged"}`);
     return {
       success: true,
       data

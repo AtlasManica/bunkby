@@ -1,10 +1,13 @@
 import {
+  createD1SharedAdapter,
   jsonError,
   jsonOk,
   requireAdmin,
   scrubExpiredIpHashes,
 } from "../_lib/security";
 import { handleAdminModerate } from "../_lib/reports";
+import { ensureListingReportsSourceColumn } from "../../shared/whatsappReports";
+import { ALLOWED_LANDLORD_VERIFICATION_STATUSES } from "../../shared/listingStatus";
 
 export async function onRequestGet({
   request,
@@ -18,6 +21,7 @@ export async function onRequestGet({
 
   try {
     await scrubExpiredIpHashes(env.DB);
+    await ensureListingReportsSourceColumn(createD1SharedAdapter(env.DB));
 
     const landlordsResult = await env.DB.prepare(
       "SELECT id, full_name, national_id_url, rates_bill_url, verification_status FROM landlords"
@@ -29,6 +33,14 @@ export async function onRequestGet({
     let reports: any[] = [];
     let moderationActions: any[] = [];
     try {
+      const url = new URL(request.url);
+      const sourceFilter = (url.searchParams.get("source") || "all").trim().toLowerCase();
+      const sourceWhere =
+        sourceFilter === "website"
+          ? "WHERE COALESCE(r.source, 'website') != 'whatsapp'"
+          : sourceFilter === "whatsapp"
+          ? "WHERE r.source = 'whatsapp'"
+          : "";
       const reportsRes = await env.DB.prepare(
         `SELECT
            r.id, r.listing_id, r.reason, r.details, r.reporter_name, r.reporter_phone,
@@ -37,6 +49,7 @@ export async function onRequestGet({
                THEN 'TEN-' || UPPER(SUBSTR(r.reporter_token_hash, 1, 8))
              ELSE 'TEN-' || r.id
            END AS reporter_id,
+           COALESCE(r.source, 'website') AS source,
            r.status, r.created_at, r.reviewed_at, r.reviewed_by, r.reviewed_by_name,
            r.moderation_notes,
            l.title AS listing_title, l.city AS listing_city, l.suburb AS listing_suburb,
@@ -56,6 +69,7 @@ export async function onRequestGet({
          FROM listing_reports r
          LEFT JOIN listings l ON l.id = r.listing_id
          LEFT JOIN landlords ld ON ld.id = l.landlord_id
+         ${sourceWhere}
          ORDER BY r.created_at DESC, r.id DESC
          LIMIT 200`
       ).all();
@@ -108,16 +122,20 @@ export async function onRequestPost({
     const targetListingId = id || targetId || listingId;
 
     if (action === "verify") {
-      const nextStatus = status || "verified";
+      if (!targetLandlordId) {
+        return jsonError("Missing landlord ID.", 400);
+      }
+      const nextStatus = String(status || "verified").trim().toLowerCase();
+      if (!(ALLOWED_LANDLORD_VERIFICATION_STATUSES as readonly string[]).includes(nextStatus)) {
+        return jsonError(
+          `Invalid landlord verification status '${nextStatus}'.`,
+          400
+        );
+      }
       await env.DB.prepare(
         "UPDATE landlords SET verification_status = ? WHERE id = ?"
       )
         .bind(nextStatus, targetLandlordId)
-        .run();
-      await env.DB.prepare(
-        "UPDATE listings SET verification_status = ? WHERE landlord_id = ? AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')"
-      )
-        .bind(nextStatus === "verified" ? "Active" : "Delisted", targetLandlordId)
         .run();
       return jsonOk({ success: true, updated: targetLandlordId, status: nextStatus });
     }

@@ -46,6 +46,7 @@ export async function onRequestPost({
     const result = await recordPropertyEvent(adapter, {
       listingId: body?.listingId ?? body?.listing_id,
       eventType: body?.eventType ?? body?.event_type,
+      source: "website",
       visitorId: body?.visitorId ?? body?.visitor_id,
       fallbackEntropy,
       userAgent,

@@ -67,6 +67,16 @@ import {
   searchLocationsCatalogue,
   toSlug,
 } from "../shared/seoData";
+import {
+  compareListingsByPrice,
+  compareListingsNewest,
+  matchListingLocation,
+  matchesAmenitiesFilter,
+  matchesCycleAwareBudget,
+  matchesNaturalLanguageSearch,
+  matchesPropertyTypeFilter,
+  parseNaturalLanguageSearchQuery,
+} from "../shared/listingSearch";
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
@@ -836,13 +846,6 @@ export default function App() {
   const [softGatePhone, setSoftGatePhone] = useState(() => localStorage.getItem("bunkby_gate_phone") || "");
   const [pendingContactRoom, setPendingContactRoom] = useState<RoomListing | null>(null);
 
-  // Paid/Premium Listing Billing State
-  const [isBillingModalOpen, setIsBillingModalOpen] = useState(false);
-  const [billingListingForm, setBillingListingForm] = useState<any>(null);
-  const [billingPhone, setBillingPhone] = useState("");
-  const [billingProvider, setBillingProvider] = useState<"EcoCash" | "InnBucks">("EcoCash");
-  const [isPaying, setIsPaying] = useState(false);
-
   // Login form state for account setup with Security PIN
   const [loginPhone, setLoginPhone] = useState("");
   const [loginName, setLoginName] = useState("");
@@ -1405,11 +1408,18 @@ export default function App() {
       isVerifiedLandlord: userProfile?.isVerified || false
     };
 
-    // Allow all listers (including hospitality, lodges, guesthouses) to list normally for free without charging window
-    await executeSaveListing(payload, false);
+    // All listings use the free-listing model
+    await executeSaveListing(payload);
   };
 
-  const executeSaveListing = async (payload: any, makePremium = false) => {
+  const executeSaveListing = async (payload: any) => {
+    if (!userProfile?.token) {
+      showToast("🔐 Please sign in with your landlord PIN to publish or edit a listing.");
+      setIsCreateModalOpen(false);
+      navigateTo("/", "account");
+      return;
+    }
+
     const isHospitality = payload.category === "hospitality" || 
       HOSPITALITY_PROPERTY_TYPES.includes(payload.propertyType);
 
@@ -1428,11 +1438,6 @@ export default function App() {
       category: payload.category || (isHospitality ? "hospitality" : "residential"),
       business_name: payload.business_name || payload.businessName || "",
       businessName: payload.business_name || payload.businessName || "",
-      isPremium: makePremium,
-      expiryDate: makePremium ? new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString() : undefined,
-      verification_status: "Active",
-      landlord_id: userProfile?.id || (userProfile?.phone ? Number(userProfile.phone.replace(/\D/g, "")) : null),
-      token: userProfile?.token,
       image_url: resolvedImageUrl,
       images: allImgs,
       contact_phone: payload.phone,
@@ -1450,39 +1455,54 @@ export default function App() {
            method: "PUT",
            headers: { 
              "Content-Type": "application/json",
-             "x-landlord-token": userProfile?.token || ""
+             "Authorization": `Bearer ${userProfile.token}`,
+             "x-landlord-token": userProfile.token
            },
            body: JSON.stringify(finalPayload)
         });
-        if (res.ok) {
-           setListings(prev => prev.map(item => String(item.id) === String(isEditing) ? { ...item, ...finalPayload, price: Number(finalPayload.price), deposit: Number(finalPayload.deposit) } : item));
+        const parsed = await parseJsonResponse<{ status?: string; isPremium?: boolean; listingTier?: string; expiryDate?: string | null; error?: string }>(res);
+        if (parsed.ok) {
+           setListings(prev => prev.map(item => String(item.id) === String(isEditing) ? {
+             ...item,
+             ...finalPayload,
+             price: Number(finalPayload.price),
+             deposit: Number(finalPayload.deposit),
+             status: parsed.data?.status ?? item.status,
+             isPremium: parsed.data?.isPremium ?? item.isPremium,
+             listingTier: parsed.data?.listingTier ?? item.listingTier,
+             expiryDate: parsed.data?.expiryDate ?? item.expiryDate,
+           } : item));
            showToast("✨ Accommodation specifications updated successfully!");
         } else {
-           const errData = await res.json().catch(() => ({}));
-           showToast(errData.error || "⚠️ Failed to update room data");
+           showToast(parsed.data?.error || "⚠️ Failed to update room data");
         }
       } else {
         const res = await fetch("/api/listings", {
            method: "POST",
            headers: { 
              "Content-Type": "application/json",
-             "x-landlord-token": userProfile?.token || ""
+             "Authorization": `Bearer ${userProfile.token}`,
+             "x-landlord-token": userProfile.token
            },
            body: JSON.stringify(finalPayload)
         });
-        const parsed = await parseJsonResponse<{ id?: number | string; error?: string }>(res);
+        const parsed = await parseJsonResponse<{ id?: number | string; landlord_id?: number; status?: string; error?: string }>(res);
         if (parsed.ok && parsed.data) {
            const data = parsed.data;
            const newListing = {
               id: data.id,
               ...finalPayload,
-              status: "Active",
+              landlord_id: data.landlord_id ?? userProfile.id,
+              status: data.status || "Active",
+              isPremium: false,
+              listingTier: "free",
+              expiryDate: null,
               leadsCount: 0,
               isSample: false,
               created_at: new Date().toISOString()
            };
            setListings(prev => [newListing, ...prev]);
-           showToast(makePremium ? "✨ Premium Listing activated for 30 Days successfully!" : "🎉 Listing published live on BunkBy!");
+           showToast("🎉 Listing published live on BunkBy!");
         } else {
           showToast(parsed.data?.error || "⚠️ Network issue, unable to list room right now");
         }
@@ -1495,8 +1515,6 @@ export default function App() {
 
     setIsCreateModalOpen(false);
     setIsEditing(null);
-    setBillingListingForm(null);
-    setIsBillingModalOpen(false);
     setUploadedImages([]);
     // Reset form
     setNewRoomForm({
@@ -1579,7 +1597,10 @@ export default function App() {
           }, 150);
         }
       } else {
-        if (data.code === "PIN_REQUIRED" || data.code === "INVALID_PIN") {
+        if (data.code === "UNPINNED_OWNERSHIP_VERIFICATION_REQUIRED") {
+          showToast(`🔐 ${data.error || "Please verify ownership via WhatsApp to set a Security PIN."}`);
+          openRecoveryModal(loginPhone.trim());
+        } else if (data.code === "PIN_REQUIRED" || data.code === "INVALID_PIN") {
           showToast(`🔒 ${data.error || "Incorrect Security PIN."}`);
         } else if (data.code === "ALREADY_EXISTS") {
           showToast(`⚠️ An account already exists with this phone number. Directing to Log In.`);
@@ -1799,12 +1820,10 @@ export default function App() {
         method: "POST",
         headers: { 
           "Content-Type": "application/json",
+          "Authorization": `Bearer ${userProfile?.token || ""}`,
           "x-landlord-token": userProfile?.token || ""
         },
-        body: JSON.stringify({
-          landlord_id: userProfile?.id,
-          token: userProfile?.token
-        })
+        body: JSON.stringify({})
       });
       const parsed = await parseJsonResponse<{ status?: string; error?: string }>(res);
       if (parsed.ok && parsed.data) {
@@ -2207,29 +2226,35 @@ export default function App() {
     };
   };
 
+  const parsedSearchTermFilters = useMemo(() => {
+    const q = searchTerm.trim();
+    return q ? parseNaturalLanguageSearchQuery(q) : null;
+  }, [searchTerm]);
+
+  const parsedCustomLocationFilters = useMemo(() => {
+    const q = customLocationQuery.trim();
+    if (!q) return null;
+    const parsed = parseNaturalLanguageSearchQuery(q);
+    return {
+      city: parsed.city,
+      suburb: parsed.suburb,
+      inferredParentCity: parsed.inferredParentCity,
+      provinceSlug: parsed.provinceSlug,
+      keywords:
+        parsed.keywords.length > 0 || parsed.city || parsed.suburb || parsed.provinceSlug
+          ? parsed.keywords
+          : [q],
+    };
+  }, [customLocationQuery]);
+
   const filteredListings = listings.filter((room) => {
-    // Only search renters see Active/verified listings (exclude Delisted, Hidden, Removed)
-    if (activeTab === "browse" && room.status !== "Active" && room.status !== "verified") return false;
+    // Only search renters see eligible Active/verified non-expired listings (exclude Delisted, Hidden, Removed, Rented, Expired, pending)
+    if (activeTab === "browse" && !isListingAvailable(room)) return false;
 
-    // Disappear expired premium listings from Browse tab after 30 days
-    if (activeTab === "browse" && room.isPremium && room.expiryDate) {
-      if (new Date(room.expiryDate) < new Date()) {
-        return false;
-      }
-    }
-
-    // Search Term match
-    if (searchTerm) {
-      const term = searchTerm.toLowerCase();
-      const matchesText = 
-        room.title.toLowerCase().includes(term) ||
-        (room.business_name && room.business_name.toLowerCase().includes(term)) ||
-        (room.businessName && room.businessName.toLowerCase().includes(term)) ||
-        room.city.toLowerCase().includes(term) ||
-        room.suburb.toLowerCase().includes(term) ||
-        room.landmark.toLowerCase().includes(term) ||
-        room.landlordName.toLowerCase().includes(term);
-      if (!matchesText) return false;
+    // Natural-language search term match (respects full output of parseNaturalLanguageSearchQuery:
+    // category, propertyType, min/max price, rent cycle, amenities, city/suburb/province, and keywords)
+    if (searchTerm && !matchesNaturalLanguageSearch(room, searchTerm, parsedSearchTermFilters)) {
+      return false;
     }
 
     // Category filter
@@ -2239,7 +2264,7 @@ export default function App() {
     }
 
     // Property Type filter
-    if (selectedPropertyType && room.propertyType !== selectedPropertyType) {
+    if (selectedPropertyType && !matchesPropertyTypeFilter(room, selectedPropertyType)) {
       return false;
     }
 
@@ -2278,17 +2303,14 @@ export default function App() {
       }
     }
 
-    if (customLocationQuery) {
-      const locQ = customLocationQuery.toLowerCase();
-      const matchesCustomLoc =
-        room.city.toLowerCase().includes(locQ) ||
-        room.suburb.toLowerCase().includes(locQ) ||
-        room.landmark.toLowerCase().includes(locQ);
-      if (!matchesCustomLoc) return false;
+    if (parsedCustomLocationFilters) {
+      if (!matchListingLocation(room, parsedCustomLocationFilters).matched) {
+        return false;
+      }
     }
 
     // Amenity filter (at least contains selected)
-    if (selectedAmenity && !room.amenities.some(a => a.toLowerCase().includes(selectedAmenity.toLowerCase()))) {
+    if (selectedAmenity && !matchesAmenitiesFilter(room, [selectedAmenity])) {
       return false;
     }
 
@@ -2297,28 +2319,45 @@ export default function App() {
       return false;
     }
 
-    // Min price
-    if (minPrice !== "" && room.price < Number(minPrice)) {
-      return false;
-    }
-
-    // Max price
-    if (maxPrice !== "" && room.price > Number(maxPrice)) {
-      return false;
+    // Rent-cycle-aware Min / Max price filter
+    if (minPrice !== "" || maxPrice !== "") {
+      const withinBudget = matchesCycleAwareBudget(room, {
+        minPrice: minPrice !== "" ? Number(minPrice) : undefined,
+        maxPrice: maxPrice !== "" ? Number(maxPrice) : undefined,
+        category: selectedCategory !== "all" ? selectedCategory : undefined,
+      });
+      if (!withinBudget) {
+        return false;
+      }
     }
 
     return true;
   });
 
   // Apply active sorting criterion
+  const activeLocationRankFilters =
+    parsedCustomLocationFilters ||
+    (parsedSearchTermFilters &&
+    (parsedSearchTermFilters.suburb || parsedSearchTermFilters.city || parsedSearchTermFilters.provinceSlug)
+      ? {
+          city: parsedSearchTermFilters.city,
+          suburb: parsedSearchTermFilters.suburb,
+          inferredParentCity: parsedSearchTermFilters.inferredParentCity,
+          provinceSlug: parsedSearchTermFilters.provinceSlug,
+        }
+      : null);
+
   const displayedListings = [...filteredListings].sort((a, b) => {
-    if (sortBy === "price_asc") return a.price - b.price;
-    if (sortBy === "price_desc") return b.price - a.price;
-    if (sortBy === "leads") return (b.leadsCount || 0) - (a.leadsCount || 0);
-    // default: newest
-    const timeA = new Date(a.createdAt || a.created_at || 0).getTime();
-    const timeB = new Date(b.createdAt || b.created_at || 0).getTime();
-    return timeB - timeA;
+    if (sortBy === "price_asc") return compareListingsByPrice(a, b, "asc", selectedCategory);
+    if (sortBy === "price_desc") return compareListingsByPrice(a, b, "desc", selectedCategory);
+    if (sortBy === "leads") return (b.leadsCount || 0) - (a.leadsCount || 0) || compareListingsNewest(a, b);
+    // default: newest (exact suburb/city match ahead of landmark/title mention, then UTC-safe created_at + id DESC)
+    if (activeLocationRankFilters) {
+      const tierA = matchListingLocation(a, activeLocationRankFilters).tier;
+      const tierB = matchListingLocation(b, activeLocationRankFilters).tier;
+      if (tierA !== tierB) return tierA - tierB;
+    }
+    return compareListingsNewest(a, b);
   });
 
   const clearAllFilters = () => {
@@ -3897,12 +3936,22 @@ export default function App() {
                   const summary = landlordAnalyticsSummary || {
                     propertyCount: 0,
                     totalViews: 0,
+                    websiteViews: 0,
+                    whatsappViews: 0,
+                    whatsappPendingDispatches: 0,
+                    whatsappFailedDispatches: 0,
                     uniqueVisitors: 0,
                     viewsToday: 0,
+                    websiteViewsToday: 0,
+                    whatsappViewsToday: 0,
                     uniqueVisitorsToday: 0,
                     views7d: 0,
+                    websiteViews7d: 0,
+                    whatsappViews7d: 0,
                     uniqueVisitors7d: 0,
                     views30d: 0,
+                    websiteViews30d: 0,
+                    whatsappViews30d: 0,
                     uniqueVisitors30d: 0,
                     whatsappClicks: 0,
                     whatsappClicksToday: 0,
@@ -3918,10 +3967,25 @@ export default function App() {
                     shares30d: 0,
                   };
                   return (
-                    <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 lg:grid-cols-10 gap-2.5">
                       <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
                         <span className="text-[10px] font-mono uppercase text-slate-400 block">Total Views</span>
                         <span className="text-lg font-display font-black text-slate-900">{summary.totalViews.toLocaleString()}</span>
+                      </div>
+                      <div className="bg-sky-50/70 rounded-xl p-3 border border-sky-100">
+                        <span className="text-[10px] font-mono uppercase text-sky-700 block">Website Views</span>
+                        <span className="text-lg font-display font-black text-sky-900">{summary.websiteViews.toLocaleString()}</span>
+                      </div>
+                      <div className="bg-emerald-50/70 rounded-xl p-3 border border-emerald-100">
+                        <span className="text-[10px] font-mono uppercase text-emerald-700 block">WhatsApp Views</span>
+                        <span className="text-lg font-display font-black text-emerald-800">{summary.whatsappViews.toLocaleString()}</span>
+                        {(summary.whatsappPendingDispatches > 0 || summary.whatsappFailedDispatches > 0) && (
+                          <span className="text-[9px] text-emerald-700/80 block leading-tight mt-0.5">
+                            {summary.whatsappPendingDispatches > 0 ? `${summary.whatsappPendingDispatches} pending` : ""}
+                            {summary.whatsappPendingDispatches > 0 && summary.whatsappFailedDispatches > 0 ? " · " : ""}
+                            {summary.whatsappFailedDispatches > 0 ? `${summary.whatsappFailedDispatches} failed` : ""}
+                          </span>
+                        )}
                       </div>
                       <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
                         <span className="text-[10px] font-mono uppercase text-slate-400 block">Unique Visitors</span>
@@ -3989,9 +4053,10 @@ export default function App() {
                     {listings
                       .filter(r => r.phone === userProfile.phone || r.landlordName === userProfile.name)
                       .map((room) => {
-                        // Expiration analysis for premium listing
-                        const isExpired = room.isPremium && room.expiryDate && new Date(room.expiryDate) < new Date();
-                        const daysLeft = room.isPremium && room.expiryDate 
+                        const isExpired =
+                          room.status === "Expired" ||
+                          Boolean(room.expiryDate && new Date(room.expiryDate) < new Date());
+                        const daysLeft = room.expiryDate
                           ? Math.ceil((new Date(room.expiryDate).getTime() - Date.now()) / (24 * 3600 * 1000))
                           : null;
 
@@ -4084,6 +4149,10 @@ export default function App() {
                               {(() => {
                                 const stats = landlordAnalyticsById[String(room.id)];
                                 const totalViews = stats?.totalViews ?? room.viewsCount ?? 0;
+                                const websiteViews = stats?.websiteViews ?? 0;
+                                const whatsappViews = stats?.whatsappViews ?? 0;
+                                const whatsappPending = stats?.whatsappPendingDispatches ?? 0;
+                                const whatsappFailed = stats?.whatsappFailedDispatches ?? 0;
                                 const uniqueVisitors = stats?.uniqueVisitors ?? 0;
                                 const viewsToday = stats?.viewsToday ?? 0;
                                 const views7d = stats?.views7d ?? 0;
@@ -4107,6 +4176,21 @@ export default function App() {
                                         <span className="text-[9px] font-mono uppercase text-slate-400 block">Total Views</span>
                                         <span className="font-bold text-slate-900">{totalViews}</span>
                                       </div>
+                                      <div className="bg-white rounded-lg p-1.5 border border-sky-100">
+                                        <span className="text-[9px] font-mono uppercase text-sky-700 block">Website Views</span>
+                                        <span className="font-bold text-sky-900">{websiteViews}</span>
+                                      </div>
+                                      <div className="bg-white rounded-lg p-1.5 border border-emerald-100">
+                                        <span className="text-[9px] font-mono uppercase text-emerald-700 block">WhatsApp Views</span>
+                                        <span className="font-bold text-emerald-800">{whatsappViews}</span>
+                                        {(whatsappPending > 0 || whatsappFailed > 0) && (
+                                          <span className="text-[8px] text-emerald-700/80 block leading-tight">
+                                            {whatsappPending > 0 ? `${whatsappPending} pend` : ""}
+                                            {whatsappPending > 0 && whatsappFailed > 0 ? "·" : ""}
+                                            {whatsappFailed > 0 ? `${whatsappFailed} fail` : ""}
+                                          </span>
+                                        )}
+                                      </div>
                                       <div className="bg-white rounded-lg p-1.5 border border-slate-100">
                                         <span className="text-[9px] font-mono uppercase text-slate-400 block">Visitors</span>
                                         <span className="font-bold text-[#052659]">{uniqueVisitors}</span>
@@ -4123,7 +4207,7 @@ export default function App() {
                                         <span className="text-[9px] font-mono uppercase text-slate-400 block">30 Days</span>
                                         <span className="font-bold text-slate-900">{views30d}</span>
                                       </div>
-                                      <div className="bg-white rounded-lg p-1.5 border border-slate-100">
+                                      <div className="bg-white rounded-lg p-1.5 border border-slate-100 col-span-2">
                                         <span className="text-[9px] font-mono uppercase text-slate-400 block">Shares</span>
                                         <span className="font-bold text-orange-600">{shares}</span>
                                       </div>
@@ -4139,36 +4223,7 @@ export default function App() {
                               {/* Quick controls including DELIST toggle and delete */}
                               <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-1.5 flex-wrap">
                                 
-                                {isExpired ? (
-                                  <button
-                                    onClick={() => {
-                                      // Trigger billing modal to renew for $5
-                                      const renewPayload = {
-                                        ...room,
-                                        title: room.title,
-                                        city: room.city,
-                                        suburb: room.suburb,
-                                        price: room.price,
-                                        deposit: room.deposit,
-                                        frequency: room.frequency,
-                                        propertyType: room.propertyType,
-                                        tenantType: room.tenantType,
-                                        amenities: room.amenities,
-                                        contactMethod: room.contactMethod,
-                                        phone: room.phone,
-                                        landlordName: room.landlordName,
-                                        imageUrl: room.images[0]
-                                      };
-                                      setBillingListingForm(renewPayload);
-                                      setBillingPhone(userProfile.phone);
-                                      setIsBillingModalOpen(true);
-                                      showToast("💰 Renew Paid Listing: Complete $5 mobile money payment.");
-                                    }}
-                                    className="bg-orange-500 hover:bg-orange-600 text-white font-bold text-xs px-3.5 py-1.5 rounded-lg transition-all shadow-sm"
-                                  >
-                                    Renew ($5 USD)
-                                  </button>
-                                ) : (
+                                {room.status !== "Hidden" && room.status !== "Removed" && (
                                   <button 
                                     onClick={() => {
                                       setNewRoomForm({
@@ -4212,7 +4267,7 @@ export default function App() {
                                   </button>
                                 )}
 
-                                {!isExpired && room.status !== "Hidden" && room.status !== "Removed" && (
+                                {!isExpired && room.status !== "Hidden" && room.status !== "Removed" && room.status !== "Rented" && (
                                   <button 
                                     onClick={() => handleToggleDelist(room.id)}
                                     className={`text-xs font-bold py-1.5 px-3 rounded-lg transition-all ${room.status === "Active" || room.status === "verified" ? "bg-orange-500 hover:bg-orange-600 text-white" : "bg-emerald-500 hover:bg-emerald-600 text-white"}`}
@@ -5653,155 +5708,6 @@ export default function App() {
 
               <p className="text-[10px] text-center text-slate-400">
                 🔒 BunkBy matches you direct. Your info verifies listing metrics.
-              </p>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
-
-      {/* PREMIUM LISTING BILLING MODAL: SIMULATE THE ECO-CASH / INN-BUCKS $5 USD MONTHLY PAYMENT */}
-      <AnimatePresence>
-        {isBillingModalOpen && billingListingForm && (
-          <div className="fixed inset-0 bg-slate-950/70 flex items-center justify-center z-50 p-4 font-sans">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="bg-white rounded-2xl sm:rounded-3xl p-4 sm:p-6 max-w-sm w-full border border-slate-100 shadow-2xl space-y-3.5 sm:space-y-4 text-left"
-            >
-              <div className="text-center space-y-1 relative pb-2 border-b border-slate-100">
-                <span className="inline-block bg-amber-100 text-amber-700 font-mono text-[9px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider animate-pulse">
-                  💰 Premium Listing Payment Required
-                </span>
-                <h3 className="font-display font-black text-lg text-slate-800">
-                  BunkBy Billing Hub
-                </h3>
-                <p className="text-xs text-slate-500 leading-snug">
-                  Commercial formats (lodges, guesthouses, boarding houses, house sales) incur a small <strong>$5 USD standard listing fee</strong> for 30 days. No agents, directly to renters!
-                </p>
-                <button
-                  onClick={() => {
-                    setIsBillingModalOpen(false);
-                    setBillingListingForm(null);
-                  }}
-                  className="absolute top-0 right-0 p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-50"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              {/* Order recap */}
-              <div className="bg-sky-500/5 rounded-2xl p-3 border border-blue-200/40 flex items-center justify-between">
-                <div>
-                  <h4 className="text-xs font-bold text-slate-700">30-Day Premium Publication</h4>
-                  <p className="text-[10px] text-slate-500 mt-0.5">Type: {billingListingForm.propertyType}</p>
-                </div>
-                <div className="text-right">
-                  <span className="text-lg font-black text-sky-700 font-mono">$5.00</span>
-                  <span className="text-[10px] text-slate-400 block font-mono">USD</span>
-                </div>
-              </div>
-
-              {/* Provider Selection */}
-              <div className="space-y-1.5">
-                <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wide">Select Payment Method</label>
-                <div className="grid grid-cols-2 gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setBillingProvider("EcoCash")}
-                    className={`p-2.5 rounded-2xl border text-center transition-all flex flex-col items-center justify-center gap-1 cursor-pointer ${
-                      billingProvider === "EcoCash"
-                        ? "border-orange-500 bg-orange-50/50 text-orange-600 font-bold"
-                        : "border-slate-200 hover:bg-slate-50 text-slate-600"
-                    }`}
-                  >
-                    <span className="text-sm">📲 EcoCash</span>
-                    <span className="text-[9px] text-slate-400 uppercase tracking-widest font-mono">Mobile Money</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setBillingProvider("InnBucks")}
-                    className={`p-2.5 rounded-2xl border text-center transition-all flex flex-col items-center justify-center gap-1 cursor-pointer ${
-                      billingProvider === "InnBucks"
-                        ? "border-sky-500 bg-sky-50 text-sky-700 font-bold"
-                        : "border-slate-200 hover:bg-slate-50 text-slate-600"
-                    }`}
-                  >
-                    <span className="text-sm">💸 InnBucks</span>
-                    <span className="text-[9px] text-slate-400 uppercase tracking-widest font-mono">In-store / App</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* payment inputs */}
-              <div className="space-y-3">
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wide mb-1">
-                    {billingProvider} Mobile Number
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={billingPhone}
-                    onChange={(e) => setBillingPhone(e.target.value)}
-                    placeholder="e.g. 0773043376"
-                    className="w-full px-4 py-3 rounded-xl border border-slate-200 text-xs font-mono font-medium focus:ring-1 focus:ring-orange-500 focus:outline-none"
-                  />
-                  <p className="text-[9px] text-slate-400 mt-1 pl-1">
-                    A secure checkout PIN prompt will be dispatched to this mobile phone check line.
-                  </p>
-                </div>
-              </div>
-
-              {/* Action buttons */}
-              <div className="pt-1">
-                {isPaying ? (
-                  <button
-                    type="button"
-                    disabled
-                    className="w-full bg-slate-100 border text-slate-500 font-semibold py-3 px-3 rounded-2xl text-xs flex items-center justify-center gap-2.5"
-                  >
-                    <div className="w-4 h-4 border-2 border-orange-500 border-t-transparent rounded-full animate-spin"></div>
-                    <span>Confirming mobile monetary transfer ($5)...</span>
-                  </button>
-                ) : (
-                  <div className="flex gap-3">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsBillingModalOpen(false);
-                        setBillingListingForm(null);
-                      }}
-                      className="w-1/3 bg-slate-50 hover:bg-slate-100 text-slate-500 font-bold py-3 px-2 rounded-2xl text-xs transition-all text-center border border-slate-200 cursor-pointer"
-                    >
-                      Cancel Listing
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!billingPhone) {
-                          showToast("⚠️ Enter your payment phone lines!");
-                          return;
-                        }
-                        setIsPaying(true);
-                        setTimeout(() => {
-                          setIsPaying(false);
-                          // Complete listing!
-                          executeSaveListing(billingListingForm, true);
-                        }, 2000);
-                      }}
-                      className="w-2/3 bg-orange-500 hover:bg-orange-600 text-white font-bold py-3 px-4 rounded-2xl text-xs shadow-lg shadow-orange-500/15 transition-all text-center flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <span>Authorize Payment</span>
-                      <span className="font-mono text-[9px] font-bold bg-white/20 px-1.5 py-0.5 rounded">$5.00</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <p className="text-[10px] text-center text-slate-400">
-                ⭐ Upon approval, your featured listing remains active and searchable in the BunkBy directory for 30 calendar days.
               </p>
             </motion.div>
           </div>

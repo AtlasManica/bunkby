@@ -32,6 +32,10 @@ interface ReportStats {
   total: number;
   hiddenListings: number;
   removedListings: number;
+  sourceCounts?: {
+    website: number;
+    whatsapp: number;
+  };
 }
 
 const DEFAULT_STATS: ReportStats = {
@@ -43,6 +47,10 @@ const DEFAULT_STATS: ReportStats = {
   total: 0,
   hiddenListings: 0,
   removedListings: 0,
+  sourceCounts: {
+    website: 0,
+    whatsapp: 0,
+  },
 };
 
 function formatDateTime(value?: string | null): string {
@@ -130,6 +138,22 @@ function getListingStatusBadge(status?: string | null) {
   );
 }
 
+function getReportSourceBadge(source?: string | null) {
+  const normalized = (source || "website").toLowerCase();
+  if (normalized === "whatsapp") {
+    return (
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-emerald-50 text-emerald-700 border border-emerald-200">
+        WhatsApp
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-sky-50 text-sky-700 border border-sky-200">
+      Website
+    </span>
+  );
+}
+
 function formatActionLabel(actionType: string): string {
   switch (actionType) {
     case "mark_under_review":
@@ -160,6 +184,7 @@ export const AdminReportsPanel: React.FC<AdminReportsPanelProps> = ({
   const [actionsHistory, setActionsHistory] = useState<ListingModerationAction[]>([]);
   const [stats, setStats] = useState<ReportStats>(DEFAULT_STATS);
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [sourceFilter, setSourceFilter] = useState<"all" | "website" | "whatsapp">("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -228,6 +253,7 @@ export const AdminReportsPanel: React.FC<AdminReportsPanelProps> = ({
     try {
       const params = new URLSearchParams();
       if (statusFilter !== "all") params.set("status", statusFilter);
+      if (sourceFilter !== "all") params.set("source", sourceFilter);
       if (searchQuery.trim()) params.set("q", searchQuery.trim());
       const res = await fetch(`/api/admin/reports?${params.toString()}`, {
         headers: {
@@ -250,7 +276,7 @@ export const AdminReportsPanel: React.FC<AdminReportsPanelProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [authToken, statusFilter, searchQuery]);
+  }, [authToken, statusFilter, sourceFilter, searchQuery]);
 
   useEffect(() => {
     loadReports();
@@ -472,51 +498,81 @@ export const AdminReportsPanel: React.FC<AdminReportsPanelProps> = ({
       </div>
 
       {/* Filter Tabs & Search Bar */}
-      <div className="bg-white border border-slate-200 rounded-2xl p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="flex flex-wrap gap-1.5">
+      <div className="bg-white border border-slate-200 rounded-2xl p-3.5 space-y-2.5">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex flex-wrap gap-1.5">
+            {[
+              { key: "all", label: `All (${stats.total})` },
+              { key: "pending", label: `Pending (${stats.pending})` },
+              { key: "under_review", label: `Under Review (${stats.under_review})` },
+              { key: "action_taken", label: `Action Taken (${stats.action_taken})` },
+              { key: "resolved", label: `Resolved (${stats.resolved})` },
+              { key: "dismissed", label: `Dismissed (${stats.dismissed})` },
+            ].map((tab) => (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setStatusFilter(tab.key)}
+                className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                  statusFilter === tab.key
+                    ? "bg-[#052659] text-white shadow-xs"
+                    : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1 sm:w-64">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search tenant ID, phone, listing, reason..."
+                className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-xs font-medium focus:outline-none focus:border-[#052659]"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={loadReports}
+              disabled={isLoading}
+              className="px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? "animate-spin" : ""}`} />
+              <span>Refresh</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
+          <span className="text-[10px] font-mono font-bold uppercase text-slate-400 mr-1">
+            Source:
+          </span>
           {[
-            { key: "all", label: `All (${stats.total})` },
-            { key: "pending", label: `Pending (${stats.pending})` },
-            { key: "under_review", label: `Under Review (${stats.under_review})` },
-            { key: "action_taken", label: `Action Taken (${stats.action_taken})` },
-            { key: "resolved", label: `Resolved (${stats.resolved})` },
-            { key: "dismissed", label: `Dismissed (${stats.dismissed})` },
+            { key: "all" as const, label: `All Sources (${stats.total})` },
+            { key: "website" as const, label: `Website (${stats.sourceCounts?.website ?? 0})` },
+            { key: "whatsapp" as const, label: `WhatsApp (${stats.sourceCounts?.whatsapp ?? 0})` },
           ].map((tab) => (
             <button
               key={tab.key}
               type="button"
-              onClick={() => setStatusFilter(tab.key)}
-              className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
-                statusFilter === tab.key
-                  ? "bg-[#052659] text-white shadow-xs"
+              onClick={() => setSourceFilter(tab.key)}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                sourceFilter === tab.key
+                  ? tab.key === "whatsapp"
+                    ? "bg-emerald-700 text-white shadow-xs"
+                    : tab.key === "website"
+                    ? "bg-sky-700 text-white shadow-xs"
+                    : "bg-[#052659] text-white shadow-xs"
                   : "bg-slate-100 text-slate-600 hover:bg-slate-200"
               }`}
             >
               {tab.label}
             </button>
           ))}
-        </div>
-
-        <div className="flex items-center gap-2">
-          <div className="relative flex-1 sm:w-64">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search tenant ID, phone, listing, reason..."
-              className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-xs font-medium focus:outline-none focus:border-[#052659]"
-            />
-          </div>
-          <button
-            type="button"
-            onClick={loadReports}
-            disabled={isLoading}
-            className="px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? "animate-spin" : ""}`} />
-            <span>Refresh</span>
-          </button>
         </div>
       </div>
 
@@ -608,7 +664,10 @@ export const AdminReportsPanel: React.FC<AdminReportsPanelProps> = ({
                   }`}
                 >
                   <td className="px-4 py-3 whitespace-nowrap">
-                    <div className="font-mono font-bold text-slate-800">Report #{rep.id}</div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono font-bold text-slate-800">Report #{rep.id}</span>
+                      {getReportSourceBadge(rep.source)}
+                    </div>
                     <div className="mt-1 inline-flex items-center gap-1 bg-indigo-50 text-indigo-800 border border-indigo-200/80 px-1.5 py-0.5 rounded font-mono text-[10px] font-bold">
                       <UserCheck className="w-3 h-3 shrink-0" />
                       <span>{tenantIdLabel}</span>
@@ -877,8 +936,11 @@ export const AdminReportsPanel: React.FC<AdminReportsPanelProps> = ({
               {/* Report details + Reported Tenant Identity */}
               <div className="bg-red-50/60 border border-red-200/80 rounded-2xl p-4 space-y-2.5">
                 <div>
-                  <div className="text-[10px] font-mono font-bold uppercase text-red-700">
-                    Reported Reason
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-mono font-bold uppercase text-red-700">
+                      Reported Reason
+                    </span>
+                    {getReportSourceBadge(selectedReport.source)}
                   </div>
                   <div className="text-sm font-bold text-red-900 mt-0.5">{selectedReport.reason}</div>
                   <p className="text-xs text-slate-700 leading-relaxed mt-1">
@@ -930,9 +992,10 @@ export const AdminReportsPanel: React.FC<AdminReportsPanelProps> = ({
                   <div className="bg-slate-50 border border-slate-200 rounded-xl divide-y divide-slate-200/70 max-h-36 overflow-y-auto">
                     {siblingReports.map((sib) => (
                       <div key={sib.id} className="p-2.5 text-xs flex items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <span className="font-mono font-bold text-slate-700">#{sib.id}</span>{" "}
-                          <span className="inline-flex items-center bg-indigo-50 text-indigo-800 border border-indigo-200/80 px-1.5 py-0.2 rounded font-mono text-[10px] font-bold mr-1">
+                        <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono font-bold text-slate-700">#{sib.id}</span>
+                          {getReportSourceBadge(sib.source)}
+                          <span className="inline-flex items-center bg-indigo-50 text-indigo-800 border border-indigo-200/80 px-1.5 py-0.2 rounded font-mono text-[10px] font-bold">
                             {sib.reporter_id || `TEN-${sib.id}`}
                           </span>
                           <span className="font-semibold text-slate-800">{sib.reason}</span>

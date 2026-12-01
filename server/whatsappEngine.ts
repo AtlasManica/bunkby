@@ -1,15 +1,46 @@
 import type { Database } from "better-sqlite3";
-import { issueLandlordPinResetCodeSync } from "./pinReset";
+import {
+  issueLandlordPinResetCodeSync,
+  verifyAndConsumeLandlordPinResetCodeSync,
+} from "./pinReset";
 import {
   AnalyticsDbAdapter,
+  deriveWhatsAppVisitorId,
+  ensureWhatsAppOutboundDispatchesTable,
   formatWhatsAppPortfolioReport,
   formatWhatsAppPropertyReport,
   getLandlordAnalytics,
   getPublicListingViewCounts,
-  normalizePhoneCandidates,
   parseWhatsAppAnalyticsCommand,
-  verifyWhatsAppAnalyticsLandlord,
+  processMetaDeliveryStatusUpdates,
+  recordWhatsAppOutboundDispatch,
 } from "../shared/analytics";
+import {
+  establishWhatsAppLandlordSession,
+  findLandlordByPhone,
+  getActiveWhatsAppLandlordSession,
+  getLandlordPhoneIdCandidates,
+  hashPinPbkdf2,
+  needsPinHashUpgrade,
+  normalizeCanonicalWhatsAppPhone,
+  resolveSessionSealingConfig,
+  revokeAllLandlordSessions,
+  SharedDbAdapter,
+  verifyPinCrossRuntime,
+  type WhatsAppSessionDiagnostic,
+} from "../shared/auth";
+import {
+  appendConfirmedDispatchedListings,
+  ensureWhatsAppContactsTable,
+  getConfirmedDispatchedListings,
+  redactDiagnosticText,
+  upsertWhatsAppContact,
+} from "../shared/whatsappContacts";
+import {
+  ensureListingReportsSourceColumn,
+  submitWhatsAppListingReport,
+} from "../shared/whatsappReports";
+import { detectWhatsAppSearchIntent } from "../shared/listingSearch";
 import {
   SEARCH_PAGE_SIZE,
   parseIncomingWhatsAppWebhook,
@@ -24,11 +55,10 @@ import {
   createListMessage,
   sendWhatsAppMessage,
   WhatsAppMessagePayload,
-  ParsedWhatsAppInput,
   SearchFilters
 } from "./whatsappService";
 
-function createEngineAnalyticsAdapter(sqliteDb: Database): AnalyticsDbAdapter {
+function createEngineAnalyticsAdapter(sqliteDb: Database): SharedDbAdapter & AnalyticsDbAdapter {
   return {
     async first<T = any>(sql: string, params: any[] = []): Promise<T | null> {
       const row = sqliteDb.prepare(sql).get(...params);
@@ -56,6 +86,10 @@ export interface BotProcessResult {
   totalMatching?: number;
   createdListingId?: number | string;
   step?: string;
+  diagnosticSessionStep?: string | null;
+  diagnosticIsReportInput?: boolean;
+  diagnosticNote?: string;
+  confirmedListingCardIds?: number[];
   deliveryResults?: Array<{
     success: boolean;
     error?: string;
@@ -104,7 +138,12 @@ export async function processWhatsAppMessage(
   rawBody: any,
   baseUrl: string,
   metaConfig?: { accessToken?: string; phoneNumberId?: string; businessAccountId?: string },
-  options?: { strictMetaOnly?: boolean }
+  options?: {
+    strictMetaOnly?: boolean;
+    sealingSecret?: string;
+    fallbackSealingSecrets?: string[];
+    reportHashSecret?: string;
+  }
 ): Promise<BotProcessResult> {
   const deliveryResults: Array<{
     success: boolean;
@@ -112,8 +151,20 @@ export async function processWhatsAppMessage(
     simulated?: boolean;
     messageId?: string;
   }> = [];
-  const result = await processWhatsAppMessageInternal(db, rawBody, baseUrl, metaConfig, deliveryResults, options);
+  const diagnosticMeta: { note?: string } = {};
+  const result = await processWhatsAppMessageInternal(
+    db,
+    rawBody,
+    baseUrl,
+    metaConfig,
+    deliveryResults,
+    options,
+    diagnosticMeta
+  );
   result.deliveryResults = deliveryResults;
+  if (diagnosticMeta.note && !result.diagnosticNote) {
+    result.diagnosticNote = diagnosticMeta.note;
+  }
   return result;
 }
 
@@ -128,9 +179,19 @@ async function processWhatsAppMessageInternal(
     simulated?: boolean;
     messageId?: string;
   }> = [],
-  options?: { strictMetaOnly?: boolean }
+  options?: {
+    strictMetaOnly?: boolean;
+    sealingSecret?: string;
+    fallbackSealingSecrets?: string[];
+    reportHashSecret?: string;
+  },
+  diagnosticMeta: { note?: string } = {}
 ): Promise<BotProcessResult> {
   ensureChatbotTable(db);
+  const sharedDb = createEngineAnalyticsAdapter(db);
+  await ensureWhatsAppContactsTable(sharedDb);
+  await ensureListingReportsSourceColumn(sharedDb);
+  await ensureWhatsAppOutboundDispatchesTable(sharedDb);
 
   const input = parseIncomingWhatsAppWebhook(rawBody, options);
 
@@ -142,12 +203,30 @@ async function processWhatsAppMessageInternal(
     };
   }
 
-  // If this is a Meta delivery/read status update, acknowledge without sending a message
+  // If this is a Meta delivery/read/failed status update, reconcile outbound dispatches
+  // and record WhatsApp impressions strictly for verified 'delivered' listing cards.
   if (input.isStatusUpdate) {
+    const statusSummary = await processMetaDeliveryStatusUpdates(sharedDb, input.statuses || []);
+    let mismatchNote: string | undefined;
+    if (statusSummary.recipientMismatches.length > 0) {
+      const summaryMismatches = statusSummary.recipientMismatches
+        .slice(0, 5)
+        .map(
+          (m) =>
+            `${m.messageIdPrefix}...(${m.status}): expected ${m.expectedPhoneMasked}, got ${m.actualPhoneMasked}`
+        )
+        .join("; ");
+      mismatchNote = `Recipient mismatch ignored: ${summaryMismatches}`.slice(0, 240);
+      console.warn(`[WhatsApp Status Recipient Mismatch] ${mismatchNote}`);
+    }
     return {
       phone: input.phone,
-      action: "STATUS_ACKNOWLEDGED",
-      outboundPayloads: []
+      action:
+        mismatchNote && statusSummary.processedCount === 0
+          ? "STATUS_RECIPIENT_MISMATCH"
+          : "STATUS_ACKNOWLEDGED",
+      outboundPayloads: [],
+      diagnosticNote: mismatchNote,
     };
   }
 
@@ -155,42 +234,150 @@ async function processWhatsAppMessageInternal(
   const text = input.text.trim();
   const lowerText = text.toLowerCase();
   const buttonPayload = input.buttonPayload || "";
-  const phoneId = Number(phone.replace(/\D/g, "")) || 0;
+  const canonicalPhone = normalizeCanonicalWhatsAppPhone(phone);
+  const phoneId = Number(canonicalPhone || phone.replace(/\D/g, "")) || 0;
   const sanitizedSender = phone ? `${phone.slice(0, 4)}***${phone.slice(-3)}` : "unknown";
 
-  console.log(`[WhatsApp Engine Invoked] Processing message from ${sanitizedSender}: "${text.slice(0, 40)}" (Type: ${input.type})`);
+  const isProdRuntime =
+    process.env.NODE_ENV === "production" ||
+    process.env.CF_PAGES === "1" ||
+    Boolean(process.argv[1]?.endsWith("server.cjs"));
+
+  const resolvedConfig = resolveSessionSealingConfig({
+    sessionSealingSecret: options?.sealingSecret || process.env.SESSION_SEALING_SECRET,
+    previousSealingSecrets: [
+      ...(options?.fallbackSealingSecrets || []),
+      ...String(process.env.SESSION_SEALING_PREVIOUS_SECRETS || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ],
+    reportHashSecret: options?.reportHashSecret || process.env.REPORT_HASH_SECRET,
+    whatsappAppSecret: process.env.WHATSAPP_APP_SECRET,
+    metaAppSecret: process.env.META_APP_SECRET,
+    legacyWhatsappAccessToken: process.env.WHATSAPP_ACCESS_TOKEN,
+    isProduction: isProdRuntime,
+  });
+  const sealingSecret = resolvedConfig.primarySecret;
+  const fallbackSealingSecrets = resolvedConfig.fallbackSecrets;
+  const handleSessionDiagnostic = (diag: WhatsAppSessionDiagnostic) => {
+    if (diag.status === "unseal_failed_key_unavailable") {
+      diagnosticMeta.note = `Auth session unavailable (${diag.phoneMasked}): ${diag.message}`.slice(0, 240);
+      console.warn(`[WhatsApp Auth Diagnostic] ${diagnosticMeta.note}`);
+    } else if (diag.status === "resealed_from_fallback") {
+      console.log(`[WhatsApp Auth] Session re-sealed onto active key for ${diag.phoneMasked}`);
+    }
+  };
+  const reportHashSecret =
+    options?.reportHashSecret ||
+    process.env.REPORT_HASH_SECRET ||
+    process.env.WHATSAPP_APP_SECRET ||
+    process.env.META_APP_SECRET ||
+    sealingSecret;
+
+  // Look up active conversation session BEFORE any logging so PINs, OTPs, and report free-text
+  // are always redacted before appearing in stdout or diagnostic records.
+  const session = db.prepare("SELECT * FROM chatbot_sessions WHERE phone_number = ?").get(phone) as any;
+  const diagnosticSessionStep = session?.current_step ? String(session.current_step) : null;
+  let diagnosticIsReportInput = diagnosticSessionStep === "AWAITING_REPORT_DETAILS";
+
+  // Automatic WhatsApp Contact Capture (privacy-safe: default marketing_consent = 0)
+  try {
+    await upsertWhatsAppContact(sharedDb, {
+      rawPhone: phone,
+      profileName: input.name,
+      interactionType: buttonPayload || input.type || "text",
+    });
+  } catch (_) {}
+
+  const safeLogPreview = redactDiagnosticText(text, {
+    sessionStep: diagnosticSessionStep,
+    isReportInput: diagnosticIsReportInput,
+  }).slice(0, 40);
+  console.log(`[WhatsApp Engine Invoked] Processing message from ${sanitizedSender}: "${safeLogPreview}" (Type: ${input.type})`);
 
   const outboundPayloads: WhatsAppMessagePayload[] = [];
-
   const outboundRawPhotos: Array<string | null> = [];
+  const outboundMeta: Array<{ isListingCard?: boolean; listingId?: number }> = [];
+  const confirmedListingCardIds: number[] = [];
 
   // Helper to append a payload
-  const queuePayload = (payload: WhatsAppMessagePayload, rawPhoto?: string | null) => {
+  const queuePayload = (
+    payload: WhatsAppMessagePayload,
+    rawPhoto?: string | null,
+    meta?: { isListingCard?: boolean; listingId?: number }
+  ) => {
     outboundPayloads.push(payload);
     outboundRawPhotos.push(rawPhoto || null);
+    outboundMeta.push(meta || {});
   };
 
-  // Helper to dispatch queued payloads to Meta
+  // Helper to dispatch queued payloads to Meta and record pending/failed dispatches ONLY
+  // for non-simulated listing_card sends. Impressions are NEVER recorded here on HTTP 200;
+  // they are recorded only upon verified Meta 'delivered' webhook status events.
   const dispatchAll = async () => {
     console.log(`[WhatsApp Engine Dispatch] Dispatching ${outboundPayloads.length} response message(s) to ${sanitizedSender}`);
+    const hasListingCards = outboundMeta.some((m) => m?.isListingCard && m?.listingId);
+    const waVisitorId = hasListingCards
+      ? await deriveWhatsAppVisitorId(phone, reportHashSecret)
+      : "";
+
     for (let i = 0; i < outboundPayloads.length; i++) {
       const p = outboundPayloads[i];
       const rawPhoto = outboundRawPhotos[i];
+      const meta = outboundMeta[i];
       const res = await sendWhatsAppMessage(p, metaConfig ? { ...metaConfig, rawPhoto } : { rawPhoto });
+      const msgId = res.data?.messages?.[0]?.id ? String(res.data.messages[0].id).trim() : undefined;
       deliveryResults.push({
         success: res.success,
         error: res.error,
         simulated: res.simulated,
-        messageId: res.data?.messages?.[0]?.id
+        messageId: msgId,
       });
+
+      const isSimulatedSend = Boolean(res.simulated);
+      const isListingCard = Boolean(meta?.isListingCard && meta?.listingId);
+      const numericLid = isListingCard ? Number(meta.listingId) : 0;
+
       if (!res.success) {
         console.warn(`[WhatsApp Engine Dispatch Warning] Failed sending payload to ${sanitizedSender}: ${res.error}`);
+        if (!isSimulatedSend && isListingCard && Number.isInteger(numericLid) && numericLid > 0) {
+          try {
+            await recordWhatsAppOutboundDispatch(sharedDb, {
+              listingId: numericLid,
+              recipientPhone: phone,
+              visitorId: waVisitorId,
+              itemType: "listing_card",
+              metaMessageId: null,
+              status: "failed",
+              errorDetail: res.error || null,
+              simulated: false,
+            });
+          } catch (_) {}
+        }
+      } else if (!isSimulatedSend && isListingCard && Number.isInteger(numericLid) && numericLid > 0) {
+        confirmedListingCardIds.push(numericLid);
+        try {
+          await recordWhatsAppOutboundDispatch(sharedDb, {
+            listingId: numericLid,
+            recipientPhone: phone,
+            visitorId: waVisitorId,
+            itemType: "listing_card",
+            metaMessageId: msgId || null,
+            status: "pending",
+            simulated: false,
+          });
+        } catch (_) {}
       }
     }
-  };
 
-  // Check for active conversation session
-  const session = db.prepare("SELECT * FROM chatbot_sessions WHERE phone_number = ?").get(phone) as any;
+    if (confirmedListingCardIds.length > 0) {
+      try {
+        const uniqueCardIds = Array.from(new Set(confirmedListingCardIds));
+        await appendConfirmedDispatchedListings(sharedDb, phone, uniqueCardIds);
+      } catch (_) {}
+    }
+  };
 
   // =========================================================================
   // COMMAND: LANDLORD SECURITY PIN RESET VIA WHATSAPP
@@ -242,7 +429,57 @@ async function processWhatsAppMessageInternal(
       phone,
       action: pinAction,
       replyText: pinMsg,
-      outboundPayloads
+      outboundPayloads,
+      diagnosticSessionStep,
+      diagnosticIsReportInput,
+    };
+  }
+
+  // =========================================================================
+  // COMMAND: EXPLICIT LANDLORD LOGOUT
+  // =========================================================================
+  const isLogoutCommand =
+    buttonPayload === "CMD_LOGOUT" ||
+    ["logout", "log out", "sign out", "signout"].includes(lowerText.replace(/\s+/g, " ").trim());
+
+  if (isLogoutCommand) {
+    const activeWaSession = await getActiveWhatsAppLandlordSession(sharedDb, {
+      rawPhone: phone,
+      sealingSecret,
+      fallbackSealingSecrets,
+      touch: false,
+      onDiagnostic: handleSessionDiagnostic,
+    });
+    const matchedLandlord = activeWaSession
+      ? null
+      : await findLandlordByPhone(sharedDb, phone);
+    const targetId = activeWaSession?.id || (matchedLandlord?.id ? Number(matchedLandlord.id) : null);
+    if (targetId) {
+      await revokeAllLandlordSessions(sharedDb, targetId, {
+        sessionType: "whatsapp",
+        whatsappPhone: phone,
+      });
+    }
+    if (session) {
+      db.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").run(phone);
+    }
+    const logoutMsg =
+      `🔓 *You have been logged out of your BunkBy landlord session on WhatsApp.*\n\n` +
+      `You can continue searching stays anytime. Send *LIST*, *MY LISTINGS*, or *MY STATS* whenever you want to sign back in with your PIN.`;
+    queuePayload(
+      createButtonMessage(phone, logoutMsg, [
+        { id: "CMD_SEARCH_MENU", title: "🔍 Search Stays" },
+        { id: "CMD_START_LISTING", title: "🏡 Post Property" },
+      ])
+    );
+    await dispatchAll();
+    return {
+      phone,
+      action: "LANDLORD_LOGOUT",
+      replyText: logoutMsg,
+      outboundPayloads,
+      diagnosticSessionStep,
+      diagnosticIsReportInput,
     };
   }
 
@@ -321,7 +558,7 @@ async function processWhatsAppMessageInternal(
       `🔍 *Find Accommodation:* Tap *Search Stays* or send a location (e.g. _"cottage in Avondale under $250"_)\n` +
       `🏡 *List a Property:* Tap *Post a Listing* or send *LIST*\n` +
       `📋 *Account & Analytics:* Tap *My Listings* or send *MY STATS*\n` +
-      `🔐 *Account Recovery:* Send *RESET PIN*\n` +
+      `🔐 *Account Recovery:* Send *RESET PIN* | *LOGOUT* to sign out\n` +
       `❓ *Help:* Send *HELP* or *CANCEL* anytime` +
       activeSessionNotice;
 
@@ -343,7 +580,9 @@ async function processWhatsAppMessageInternal(
       phone,
       action: "WELCOME_MENU",
       replyText: welcomeMsg,
-      outboundPayloads
+      outboundPayloads,
+      diagnosticSessionStep,
+      diagnosticIsReportInput,
     };
   }
 
@@ -365,7 +604,9 @@ async function processWhatsAppMessageInternal(
       suburb: opts.filters.suburb || "",
       minPrice: opts.filters.minPrice ?? null,
       maxPrice: opts.filters.maxPrice ?? null,
+      priceCycle: opts.filters.priceCycle || "",
       amenities: opts.filters.amenities || [],
+      keywords: opts.filters.keywords || [],
       query: cleanQ.toLowerCase()
     };
     const searchKey = JSON.stringify(canonicalFilters);
@@ -423,7 +664,7 @@ async function processWhatsAppMessageInternal(
       };
     }
 
-    // 2. Build DB query filters (use keyset cursor + seen IDs when advancing from stored state)
+    // 2. Build DB query filters (use cursor + seen IDs when advancing from stored state)
     const queryFilters: SearchFilters = { ...opts.filters };
     let priorSeenIds: number[] = [];
     let startIndexOffset = opts.requestedOffset;
@@ -440,7 +681,8 @@ async function processWhatsAppMessageInternal(
         priorSeenIds = [];
       }
       if (existingState.cursor_created_at && existingState.cursor_id !== null && existingState.cursor_id !== undefined) {
-        queryFilters.cursorIsPremium = Number(existingState.cursor_is_premium ?? 0);
+        queryFilters.cursorTier = Number(existingState.cursor_is_premium ?? 1);
+        queryFilters.cursorIsPremium = Number(existingState.cursor_is_premium ?? 1);
         queryFilters.cursorCreatedAt = String(existingState.cursor_created_at);
         queryFilters.cursorId = Number(existingState.cursor_id);
       } else {
@@ -465,7 +707,7 @@ async function processWhatsAppMessageInternal(
     }
 
     const pageRes = searchListingsPaginated(db, queryFilters, SEARCH_PAGE_SIZE);
-    const { results, totalMatching, nextCursor, hasMore } = pageRes;
+    const { results, totalMatching, nextCursor, hasMore, usedCityFallback, fallbackCityName } = pageRes;
 
     const locDisplay = cleanQ || "All Locations";
     const catNote = opts.categoryLabel
@@ -508,7 +750,12 @@ async function processWhatsAppMessageInternal(
     const endNum = startIndexOffset + results.length;
     const newSeenIds = Array.from(new Set([...priorSeenIds, ...results.map(r => Number(r.id))]));
     const updatedDispatched = opts.requestedOffset > 0 ? startIndexOffset + results.length : results.length;
-    const realHasMore = hasMore && updatedDispatched < totalMatching;
+    const realHasMore = hasMore;
+
+    const persistedFiltersPayload = {
+      ...opts.filters,
+      rawQuery: cleanQ,
+    };
 
     db.prepare(`
       INSERT INTO whatsapp_search_state (
@@ -529,17 +776,19 @@ async function processWhatsAppMessageInternal(
     `).run(
       phone,
       searchKey,
-      JSON.stringify(opts.filters),
+      JSON.stringify(persistedFiltersPayload),
       totalMatching,
       updatedDispatched,
-      nextCursor ? nextCursor.is_premium : 0,
+      nextCursor ? nextCursor.tier : 1,
       nextCursor ? nextCursor.created_at : null,
       nextCursor ? nextCursor.id : null,
       JSON.stringify(newSeenIds),
       opts.pagePayloadId || ""
     );
 
-    const headerMsg = `🏡 *Showing ${startNum}–${endNum} of ${totalMatching}${catNote}${locNote}:*`;
+    const headerMsg = usedCityFallback && fallbackCityName
+      ? `🏡 *No exact listings in "${opts.filters.suburb || cleanQ}" — showing ${startNum}–${endNum} of ${totalMatching}${catNote} in ${fallbackCityName}:*`
+      : `🏡 *Showing ${startNum}–${endNum} of ${totalMatching}${catNote}${locNote}:*`;
     queuePayload(createTextMessage(phone, headerMsg, false));
 
     for (let i = 0; i < results.length; i++) {
@@ -547,7 +796,8 @@ async function processWhatsAppMessageInternal(
       const validPhotos = extractValidListingImages(listing.image_url);
       queuePayload(
         buildListingCard(listing, baseUrl, phone, startNum + i),
-        validPhotos[0] || null
+        validPhotos[0] || null,
+        { isListingCard: true, listingId: Number(listing.id) }
       );
     }
 
@@ -559,14 +809,14 @@ async function processWhatsAppMessageInternal(
       navButtons.push({ id: "CMD_START_LISTING", title: "🏡 Post Property" });
     } else {
       navButtons.push({ id: "CMD_SEARCH_MENU", title: "🔍 New Search" });
-      navButtons.push({ id: "CMD_MY_LISTINGS", title: "📋 My Listings" });
+      navButtons.push({ id: "CMD_REPORT_MENU", title: "🚩 Report Listing" });
       navButtons.push({ id: "CMD_START_LISTING", title: "🏡 Post Property" });
     }
 
     const remaining = Math.max(0, totalMatching - endNum);
     const footerText = realHasMore
-      ? `📄 *Showing ${startNum}–${endNum} of ${totalMatching}* (${remaining} more available).\nTap *Next 5 Results* below or visit *bunkby.com* for maps & full galleries.`
-      : `✅ *End of results (${endNum} of ${totalMatching} shown).*\nVisit *bunkby.com* to see full galleries or refine your search.`;
+      ? `📄 *Showing ${startNum}–${endNum} of ${totalMatching}* (${remaining} more available).\nReply *REPORT [ID]* on any property to flag an issue.\nTap *Next 5 Results* below or visit *bunkby.com* for maps & full galleries.`
+      : `✅ *End of results (${endNum} of ${totalMatching} shown).*\nTap *Report Listing* or reply *REPORT [ID]* if you spot an issue.`;
 
     queuePayload(
       createButtonMessage(
@@ -584,7 +834,10 @@ async function processWhatsAppMessageInternal(
       searchResultsCount: results.length,
       totalMatching,
       replyText: headerMsg,
-      outboundPayloads
+      outboundPayloads,
+      confirmedListingCardIds,
+      diagnosticSessionStep,
+      diagnosticIsReportInput,
     };
   };
 
@@ -793,33 +1046,17 @@ async function processWhatsAppMessageInternal(
     );
   };
 
-  // =========================================================================
-  // COMMAND: START LISTING FLOW (LANDLORD / HOST)
-  // =========================================================================
-  if (
-    (!session && (
-      lowerText === "list" ||
-      lowerText === "post" ||
-      lowerText === "register" ||
-      lowerText === "add room" ||
-      lowerText === "new listing" ||
-      lowerText === "host"
-    )) ||
-    buttonPayload === "CMD_START_LISTING" ||
-    buttonPayload === "CMD_LIST"
-  ) {
-    // Ensure landlord record exists in database
-    const existingLandlord = db.prepare("SELECT * FROM landlords WHERE id = ?").get(phoneId);
-    if (!existingLandlord) {
-      db.prepare("INSERT INTO landlords (id, full_name, verification_status) VALUES (?, ?, 'pending')")
-        .run(phoneId, input.name || `WhatsApp Host (${phone})`);
-    }
-
+  // Helper: Start property listing flow for authenticated landlord
+  const startListingFlowForLandlord = async (
+    landlordId: number,
+    landlordName: string,
+    bannerPrefix = ""
+  ): Promise<BotProcessResult> => {
     const initialData = JSON.stringify({
       phone_number: phone,
-      landlord_id: phoneId,
+      landlord_id: landlordId,
       contact_phone: phone,
-      landlord_name: input.name || `WhatsApp Host (${phone})`
+      landlord_name: landlordName || input.name || `WhatsApp Host (${phone})`
     });
 
     db.prepare(`
@@ -831,7 +1068,9 @@ async function processWhatsAppMessageInternal(
         updated_at = CURRENT_TIMESTAMP
     `).run(phone, initialData);
 
-    const stepMsg = "🏡 *Welcome to BunkBy Listing Assistant!*\n\nLet's get your property published directly with zero agent fees.\n\n*Step 1/8: Choose Property Category*\nTap *Choose Category* below to select from:\n• Residential Rentals\n• Hospitality & Stays\n• Commercial Properties\n• Student Accommodation";
+    const stepMsg =
+      bannerPrefix +
+      "🏡 *Welcome to BunkBy Listing Assistant!*\n\nLet's get your property published directly with zero agent fees.\n\n*Step 1/8: Choose Property Category*\nTap *Choose Category* below to select from:\n• Residential Rentals\n• Hospitality & Stays\n• Commercial Properties\n• Student Accommodation";
     queueListingCategoryMenu(stepMsg);
 
     await dispatchAll();
@@ -840,12 +1079,218 @@ async function processWhatsAppMessageInternal(
       action: "SESSION_STARTED",
       step: "AWAITING_CATEGORY",
       replyText: stepMsg,
-      outboundPayloads
+      outboundPayloads,
+      diagnosticSessionStep,
+      diagnosticIsReportInput,
     };
-  }
+  };
+
+  // Helper: Execute landlord analytics command for authenticated landlord
+  const runAnalyticsCommand = async (
+    analyticsCmd: NonNullable<ReturnType<typeof parseWhatsAppAnalyticsCommand>>,
+    requesterId: number,
+    isAdmin: boolean
+  ): Promise<BotProcessResult> => {
+    if (analyticsCmd.kind === "PROPERTY_HELP") {
+      const helpMsg =
+        `📊 *BunkBy Property Analytics*\n\n` +
+        `To view analytics for a specific listing, reply:\n` +
+        `• *PROPERTY STATS [ID]* (e.g. *PROPERTY STATS 12*)\n\n` +
+        `Or check your overall performance:\n` +
+        `• *MY STATS*\n` +
+        `• *TODAY STATS*\n` +
+        `• *WEEKLY REPORT*\n` +
+        `• *MONTHLY REPORT*`;
+      queuePayload(
+        createButtonMessage(phone, helpMsg, [
+          { id: "CMD_MY_STATS", title: "📊 My Stats" },
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+        ])
+      );
+      await dispatchAll();
+      return { phone, action: "ANALYTICS_HELP", replyText: helpMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    if (analyticsCmd.kind === "PROPERTY") {
+      const result = await getLandlordAnalytics(sharedDb, {
+        requesterId,
+        isAdmin,
+        filterListingId: analyticsCmd.listingId,
+      });
+
+      if (result.notFound) {
+        const notFoundMsg = `⚠️ Property #${analyticsCmd.listingId} was not found.\n\nReply *MY LISTINGS* to view your properties and their IDs.`;
+        queuePayload(
+          createButtonMessage(phone, notFoundMsg, [
+            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+            { id: "CMD_MY_STATS", title: "📊 My Stats" },
+          ])
+        );
+        await dispatchAll();
+        return { phone, action: "ANALYTICS_NOT_FOUND", replyText: notFoundMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+
+      if (result.forbidden || result.properties.length === 0) {
+        const forbiddenMsg =
+          `⛔ *Access Denied*\n\n` +
+          `You can only view analytics for properties owned by your BunkBy landlord account.\n\n` +
+          `Reply *MY STATS* or *MY LISTINGS* to check your own properties.`;
+        queuePayload(
+          createButtonMessage(phone, forbiddenMsg, [
+            { id: "CMD_MY_STATS", title: "📊 My Stats" },
+            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+          ])
+        );
+        await dispatchAll();
+        return { phone, action: "ANALYTICS_FORBIDDEN", replyText: forbiddenMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+
+      const reportMsg = formatWhatsAppPropertyReport(result.properties[0], "ALL");
+      queuePayload(
+        createButtonMessage(phone, reportMsg, [
+          { id: "CMD_MY_STATS", title: "📊 Portfolio Stats" },
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+        ])
+      );
+      await dispatchAll();
+      return { phone, action: "ANALYTICS_PROPERTY_REPORT", replyText: reportMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    const focus =
+      analyticsCmd.kind === "TODAY"
+        ? "TODAY"
+        : analyticsCmd.kind === "WEEKLY"
+        ? "WEEKLY"
+        : analyticsCmd.kind === "MONTHLY"
+        ? "MONTHLY"
+        : "ALL";
+    const result = await getLandlordAnalytics(sharedDb, {
+      requesterId,
+      isAdmin,
+    });
+    const reportMsg = formatWhatsAppPortfolioReport(result, focus);
+    queuePayload(
+      createButtonMessage(phone, reportMsg, [
+        { id: "CMD_TODAY_STATS", title: "📅 Today Stats" },
+        { id: "CMD_WEEKLY_REPORT", title: "📈 Weekly Report" },
+        { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+      ])
+    );
+    await dispatchAll();
+    return { phone, action: `ANALYTICS_${focus}_REPORT`, replyText: reportMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+  };
+
+  // Helper: Execute MY LISTINGS / DELETE for authenticated landlord
+  const runMyListingsCommand = async (
+    landlordId: number,
+    cmdText: string,
+    cmdPayload?: string
+  ): Promise<BotProcessResult> => {
+    const cmdLower = cmdText.toLowerCase().trim();
+    const candidates = Array.from(
+      new Set([landlordId, ...getLandlordPhoneIdCandidates(phone)])
+    );
+    const idPlaceholders = candidates.map(() => "?").join(", ");
+    const last9 = phone.replace(/\D/g, "").slice(-9);
+
+    const confirmMatch = cmdPayload?.match(/^DEL_CONFIRM_(\d+)$/);
+    const promptMatch = cmdPayload?.match(/^DEL_PROMPT_(\d+)$/);
+    const textDelMatch = cmdLower.match(/^(?:delete|del|remove)\s+(\d+)$/);
+
+    if (confirmMatch) {
+      const delId = Number(confirmMatch[1]);
+      db.prepare(`
+        UPDATE listings
+        SET verification_status = 'Delisted'
+        WHERE id = ?
+          AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')
+          AND (
+            landlord_id IN (${idPlaceholders}) OR
+            (landlord_id IS NULL AND (contact_phone = ? OR contact_phone LIKE ?))
+          )
+      `).run(delId, ...candidates, phone, `%${last9}%`);
+      const delMsg = `🗑️ *Listing #${delId} has been removed from BunkBy.*`;
+      queuePayload(
+        createButtonMessage(phone, delMsg, [
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+          { id: "CMD_START_LISTING", title: "🏡 Post Property" },
+          { id: "CMD_SEARCH_MENU", title: "🔍 Search Stays" }
+        ])
+      );
+      await dispatchAll();
+      return { phone, action: "LISTING_DELETED", replyText: delMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    if (promptMatch || textDelMatch) {
+      const targetId = Number(promptMatch ? promptMatch[1] : textDelMatch![1]);
+      const target = db.prepare(`
+        SELECT id, title, suburb FROM listings
+        WHERE id = ? AND verification_status != 'Delisted'
+          AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')
+          AND (
+            landlord_id IN (${idPlaceholders}) OR
+            (landlord_id IS NULL AND (contact_phone = ? OR contact_phone LIKE ?))
+          )
+      `).get(targetId, ...candidates, phone, `%${last9}%`) as any;
+      if (!target) {
+        const notFoundMsg = `⚠️ Listing #${targetId} was not found under your landlord account.`;
+        queuePayload(createTextMessage(phone, notFoundMsg));
+        await dispatchAll();
+        return { phone, action: "DELETE_NOT_FOUND", replyText: notFoundMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+      const confirmPrompt = `⚠️ *Confirm Deletion of Listing #${target.id}*\n\n"${target.title}" in ${target.suburb}\n\nAre you sure?`;
+      queuePayload(
+        createButtonMessage(phone, confirmPrompt, [
+          { id: `DEL_CONFIRM_${target.id}`, title: "🗑️ Yes, Delete" },
+          { id: "CMD_MY_LISTINGS", title: "❌ Cancel / Keep" }
+        ])
+      );
+      await dispatchAll();
+      return { phone, action: "DELETE_CONFIRMATION_PROMPT", replyText: confirmPrompt, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    const items = db.prepare(
+      `SELECT id, title, suburb, price, rent_cycle FROM listings
+       WHERE verification_status != 'Delisted'
+         AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')
+         AND (landlord_id IN (${idPlaceholders}) OR (landlord_id IS NULL AND (contact_phone = ? OR contact_phone LIKE ?)))
+       ORDER BY id DESC LIMIT 10`
+    ).all(...candidates, phone, `%${last9}%`) as any[];
+
+    if (items.length === 0) {
+      const emptyMsg = "📋 *You currently have no active listings on BunkBy.*\n\nWould you like to post a property?";
+      queuePayload(
+        createButtonMessage(phone, emptyMsg, [
+          { id: "CMD_START_LISTING", title: "🏡 Post Property" },
+          { id: "CMD_SEARCH_MENU", title: "🔍 Search Stays" }
+        ])
+      );
+      await dispatchAll();
+      return { phone, action: "NO_MY_LISTINGS", replyText: emptyMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    const itemIds = items.map((i) => Number(i.id)).filter((id) => Number.isInteger(id) && id > 0);
+    const viewCounts = await getPublicListingViewCounts(sharedDb, itemIds);
+
+    let listSummary = `📋 *Your Active BunkBy Listings (${items.length}):*\n\n`;
+    for (const item of items) {
+      const views = viewCounts[String(item.id)] || 0;
+      listSummary += `• *#${item.id}*: ${item.title} (${item.suburb}) - $${item.price}/${item.rent_cycle || "Month"} · ${views} views\n`;
+    }
+    listSummary += `\nReply *PROPERTY STATS [ID]* or *MY STATS* for analytics, or *delete [id]* to remove:`;
+    queuePayload(
+      createButtonMessage(phone, listSummary, [
+        { id: "CMD_MY_STATS", title: "📊 My Stats" },
+        { id: `DEL_PROMPT_${items[0].id}`, title: `🗑️ Delete #${items[0].id}` },
+        { id: "CMD_START_LISTING", title: "🏡 Add Listing" }
+      ])
+    );
+    await dispatchAll();
+    return { phone, action: "MY_LISTINGS_LISTED", replyText: listSummary, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+  };
 
   // =========================================================================
-  // ACTIVE CONVERSATION STATE MACHINE (LISTING & GUIDED SEARCH)
+  // ACTIVE CONVERSATION STATE MACHINE (REPORT, AUTH, REGISTRATION, SEARCH, LISTING)
   // =========================================================================
   if (session) {
     const currentStep = session.current_step;
@@ -854,6 +1299,290 @@ async function processWhatsAppMessageInternal(
       data = JSON.parse(session.collected_data || "{}");
     } catch {
       data = {};
+    }
+
+    // --- REPORT FLOW STEP: AWAITING_REPORT_DETAILS ---
+    if (currentStep === "AWAITING_REPORT_DETAILS") {
+      diagnosticIsReportInput = true;
+      const dispatchedIds = await getConfirmedDispatchedListings(sharedDb, phone);
+      const reportResult = await submitWhatsAppListingReport(sharedDb, {
+        listingId: Number(data.reportListingId || 0),
+        reporterPhone: phone,
+        reporterName: input.name,
+        reasonText: text,
+        hashSecret: reportHashSecret,
+        dispatchedListingIds: dispatchedIds,
+      });
+
+      if (reportResult.ok) {
+        db.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").run(phone);
+        queuePayload(
+          createButtonMessage(phone, reportResult.userMessage, [
+            { id: "CMD_SEARCH_MENU", title: "🔍 Search Stays" },
+            { id: "CMD_MAIN_MENU", title: "🏠 Main Menu" },
+          ])
+        );
+        await dispatchAll();
+        return {
+          phone,
+          action: "WHATSAPP_REPORT_SUBMITTED",
+          replyText: reportResult.userMessage,
+          outboundPayloads,
+          diagnosticSessionStep,
+          diagnosticIsReportInput,
+        };
+      } else if (reportResult.code === "REASON_TOO_SHORT") {
+        queuePayload(
+          createButtonMessage(phone, reportResult.userMessage, [
+            { id: "BTN_CANCEL", title: "❌ Cancel" },
+          ])
+        );
+        await dispatchAll();
+        return {
+          phone,
+          action: "REPORT_REASON_TOO_SHORT",
+          step: "AWAITING_REPORT_DETAILS",
+          replyText: reportResult.userMessage,
+          outboundPayloads,
+          diagnosticSessionStep,
+          diagnosticIsReportInput,
+        };
+      } else {
+        db.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").run(phone);
+        queuePayload(
+          createButtonMessage(phone, reportResult.userMessage, [
+            { id: "CMD_SEARCH_MENU", title: "🔍 Search Stays" },
+            { id: "CMD_MAIN_MENU", title: "🏠 Main Menu" },
+          ])
+        );
+        await dispatchAll();
+        return {
+          phone,
+          action: `REPORT_${reportResult.code || "FAILED"}`,
+          replyText: reportResult.userMessage,
+          outboundPayloads,
+          diagnosticSessionStep,
+          diagnosticIsReportInput,
+        };
+      }
+    }
+
+    // --- LANDLORD AUTH FLOW: AWAITING_LANDLORD_PIN_AUTH ---
+    if (currentStep === "AWAITING_LANDLORD_PIN_AUTH") {
+      const cleanCandidate = text.trim();
+      const landlordRow = db.prepare("SELECT * FROM landlords WHERE id = ?").get(data.landlordId) as any;
+
+      if (!landlordRow || !landlordRow.account_pin) {
+        db.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").run(phone);
+        const msg = `⚠️ Your landlord account could not be verified automatically. Please try *LIST* or *RESET PIN*.`;
+        queuePayload(createTextMessage(phone, msg));
+        await dispatchAll();
+        return { phone, action: "LANDLORD_AUTH_ACCOUNT_MISSING", replyText: msg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+
+      const validPin = await verifyPinCrossRuntime(cleanCandidate, String(landlordRow.account_pin));
+      if (!validPin) {
+        const nextAttempts = Number(data.pinAttempts || 0) + 1;
+        if (nextAttempts >= 5) {
+          db.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").run(phone);
+          const lockedMsg =
+            `🔒 *Too many incorrect PIN attempts.*\n\n` +
+            `Please tap *Forgot PIN* or send *RESET PIN* to verify via one-time code, or tap *Search Stays*.`;
+          queuePayload(
+            createButtonMessage(phone, lockedMsg, [
+              { id: "CMD_RESET_PIN", title: "🔑 Forgot PIN" },
+              { id: "CMD_SEARCH_MENU", title: "🔍 Search Stays" },
+            ])
+          );
+          await dispatchAll();
+          return { phone, action: "LANDLORD_PIN_LOCKED", replyText: lockedMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+        }
+
+        data.pinAttempts = nextAttempts;
+        db.prepare("UPDATE chatbot_sessions SET collected_data = ?, updated_at = CURRENT_TIMESTAMP WHERE phone_number = ?")
+          .run(JSON.stringify(data), phone);
+        const retryMsg =
+          `🔒 *Incorrect Security PIN.* (${5 - nextAttempts} attempt${5 - nextAttempts === 1 ? "" : "s"} left)\n\n` +
+          `Please enter your 4 to 8 digit Security PIN, tap *Forgot PIN*, or tap *Cancel*:`;
+        queuePayload(
+          createButtonMessage(phone, retryMsg, [
+            { id: "CMD_RESET_PIN", title: "🔑 Forgot PIN" },
+            { id: "BTN_CANCEL", title: "❌ Cancel" },
+          ])
+        );
+        await dispatchAll();
+        return { phone, action: "LANDLORD_PIN_RETRY", step: "AWAITING_LANDLORD_PIN_AUTH", replyText: retryMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+
+      if (needsPinHashUpgrade(String(landlordRow.account_pin))) {
+        const upgradedHash = await hashPinPbkdf2(cleanCandidate);
+        db.prepare("UPDATE landlords SET account_pin = ?, auth_token = NULL WHERE id = ?")
+          .run(upgradedHash, landlordRow.id);
+      }
+
+      const { session: established } = await establishWhatsAppLandlordSession(sharedDb, {
+        landlordId: Number(landlordRow.id),
+        rawPhone: phone,
+        sealingSecret,
+      });
+      db.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").run(phone);
+
+      const intendedAction = String(data.intendedAction || "LIST");
+      if (intendedAction === "ANALYTICS") {
+        const analyticsCmd = parseWhatsAppAnalyticsCommand(
+          String(data.intendedText || "my stats"),
+          data.intendedPayload || undefined
+        ) || { kind: "PORTFOLIO_ALL" as const };
+        return await runAnalyticsCommand(analyticsCmd, established.id, established.isAdmin);
+      }
+      if (intendedAction === "MY_LISTINGS") {
+        return await runMyListingsCommand(
+          established.id,
+          String(data.intendedText || "my listings"),
+          data.intendedPayload || undefined
+        );
+      }
+      return await startListingFlowForLandlord(established.id, established.name);
+    }
+
+    // --- UNPINNED LEGACY ACCOUNT: REQUIRE VERIFIED OTP BEFORE SETTING PIN ---
+    if (currentStep === "AWAITING_UNPINNED_OTP") {
+      const check = verifyAndConsumeLandlordPinResetCodeSync(
+        db,
+        Number(data.landlordId || 0),
+        text
+      );
+      if (!check.ok) {
+        const failMsg =
+          `🔐 *Verification Failed*\n\n${check.error}\n\n` +
+          `Please enter the 6-digit verification code above, or tap *Cancel*:`;
+        queuePayload(createButtonMessage(phone, failMsg, [{ id: "BTN_CANCEL", title: "❌ Cancel" }]));
+        await dispatchAll();
+        return { phone, action: `UNPINNED_OTP_${check.code || "INVALID"}`, step: "AWAITING_UNPINNED_OTP", replyText: failMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+
+      const nextData = {
+        unpinnedLandlordId: Number(data.landlordId),
+        regName: data.landlordName || input.name || "Landlord",
+        intendedAction: data.intendedAction || "LIST",
+        intendedText: data.intendedText || "",
+        intendedPayload: data.intendedPayload || "",
+      };
+      db.prepare("UPDATE chatbot_sessions SET current_step = 'AWAITING_REG_PIN', collected_data = ?, updated_at = CURRENT_TIMESTAMP WHERE phone_number = ?")
+        .run(JSON.stringify(nextData), phone);
+
+      const okMsg =
+        `✅ *Ownership Verified!*\n\n` +
+        `Now choose a *4 to 8 digit Security PIN* (numbers only) to protect your landlord account:`;
+      queuePayload(createButtonMessage(phone, okMsg, [{ id: "BTN_CANCEL", title: "❌ Cancel" }]));
+      await dispatchAll();
+      return { phone, action: "UNPINNED_OTP_VERIFIED_PROMPT_PIN", step: "AWAITING_REG_PIN", replyText: okMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    // --- NEW LANDLORD REGISTRATION STEP 1: FULL NAME ---
+    if (currentStep === "AWAITING_REG_FULLNAME") {
+      const cleanFullName = text.replace(/\s+/g, " ").trim();
+      if (cleanFullName.length < 2 || cleanFullName.length > 100 || /^\d+$/.test(cleanFullName)) {
+        const retryMsg = `⚠️ Please enter a valid *Full Name* (e.g. *Tendai Moyo*):`;
+        queuePayload(createButtonMessage(phone, retryMsg, [{ id: "BTN_CANCEL", title: "❌ Cancel" }]));
+        await dispatchAll();
+        return { phone, action: "REG_FULLNAME_RETRY", step: "AWAITING_REG_FULLNAME", replyText: retryMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+
+      data.regName = cleanFullName;
+      db.prepare("UPDATE chatbot_sessions SET current_step = 'AWAITING_REG_PIN', collected_data = ?, updated_at = CURRENT_TIMESTAMP WHERE phone_number = ?")
+        .run(JSON.stringify(data), phone);
+
+      const promptPinMsg =
+        `✅ Name saved: *${cleanFullName}*\n\n` +
+        `*Step 2 of 3:* Choose a *4 to 8 digit Security PIN* (numbers only, e.g. 4829) to protect your landlord account:`;
+      queuePayload(createButtonMessage(phone, promptPinMsg, [{ id: "BTN_CANCEL", title: "❌ Cancel" }]));
+      await dispatchAll();
+      return { phone, action: "REG_PROMPT_PIN", step: "AWAITING_REG_PIN", replyText: promptPinMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    // --- REGISTRATION / UNPINNED CLAIM STEP 2: ENTER PIN (Hashed ONLY) ---
+    if (currentStep === "AWAITING_REG_PIN") {
+      const cleanPin = text.trim();
+      if (!/^\d{4,8}$/.test(cleanPin)) {
+        const retryMsg = `⚠️ Security PIN must be *4 to 8 digits* (numbers only). Please enter your chosen PIN:`;
+        queuePayload(createButtonMessage(phone, retryMsg, [{ id: "BTN_CANCEL", title: "❌ Cancel" }]));
+        await dispatchAll();
+        return { phone, action: "REG_PIN_RETRY", step: "AWAITING_REG_PIN", replyText: retryMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+
+      data.pendingPinHash = await hashPinPbkdf2(cleanPin);
+      db.prepare("UPDATE chatbot_sessions SET current_step = 'AWAITING_REG_PIN_CONFIRM', collected_data = ?, updated_at = CURRENT_TIMESTAMP WHERE phone_number = ?")
+        .run(JSON.stringify(data), phone);
+
+      const confirmMsg = `*Step 3 of 3:* Please re-enter the same *4 to 8 digit Security PIN* to confirm:`;
+      queuePayload(createButtonMessage(phone, confirmMsg, [{ id: "BTN_CANCEL", title: "❌ Cancel" }]));
+      await dispatchAll();
+      return { phone, action: "REG_PROMPT_PIN_CONFIRM", step: "AWAITING_REG_PIN_CONFIRM", replyText: confirmMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    // --- REGISTRATION / UNPINNED CLAIM STEP 3: CONFIRM PIN & START SESSION ---
+    if (currentStep === "AWAITING_REG_PIN_CONFIRM") {
+      const cleanConfirm = text.trim();
+      const matches = await verifyPinCrossRuntime(cleanConfirm, data.pendingPinHash);
+      if (!/^\d{4,8}$/.test(cleanConfirm) || !matches) {
+        delete data.pendingPinHash;
+        db.prepare("UPDATE chatbot_sessions SET current_step = 'AWAITING_REG_PIN', collected_data = ?, updated_at = CURRENT_TIMESTAMP WHERE phone_number = ?")
+          .run(JSON.stringify(data), phone);
+
+        const mismatchMsg = `⚠️ Those PINs did not match.\n\nPlease enter your new *4 to 8 digit Security PIN* again:`;
+        queuePayload(createButtonMessage(phone, mismatchMsg, [{ id: "BTN_CANCEL", title: "❌ Cancel" }]));
+        await dispatchAll();
+        return { phone, action: "REG_PIN_MISMATCH", step: "AWAITING_REG_PIN", replyText: mismatchMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+
+      const pinHash = String(data.pendingPinHash);
+      let targetLandlordId = Number(data.unpinnedLandlordId || 0);
+      let targetLandlordName = String(data.regName || input.name || "Landlord");
+
+      if (targetLandlordId > 0) {
+        db.prepare("UPDATE landlords SET account_pin = ?, auth_token = NULL WHERE id = ?")
+          .run(pinHash, targetLandlordId);
+        await revokeAllLandlordSessions(sharedDb, targetLandlordId);
+      } else {
+        const existing = await findLandlordByPhone(sharedDb, phone);
+        if (existing) {
+          targetLandlordId = Number(existing.id);
+          targetLandlordName = String(existing.full_name || targetLandlordName);
+        } else {
+          targetLandlordId = Number(canonicalPhone || phoneId);
+          db.prepare("INSERT INTO landlords (id, full_name, account_pin, auth_token, verification_status) VALUES (?, ?, ?, NULL, 'pending')")
+            .run(targetLandlordId, targetLandlordName, pinHash);
+        }
+      }
+
+      await establishWhatsAppLandlordSession(sharedDb, {
+        landlordId: targetLandlordId,
+        rawPhone: phone,
+        sealingSecret,
+      });
+      db.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").run(phone);
+
+      const intendedAction = String(data.intendedAction || "LIST");
+      if (intendedAction === "ANALYTICS") {
+        const analyticsCmd = parseWhatsAppAnalyticsCommand(
+          String(data.intendedText || "my stats"),
+          data.intendedPayload || undefined
+        ) || { kind: "PORTFOLIO_ALL" as const };
+        return await runAnalyticsCommand(analyticsCmd, targetLandlordId, false);
+      }
+      if (intendedAction === "MY_LISTINGS") {
+        return await runMyListingsCommand(
+          targetLandlordId,
+          String(data.intendedText || "my listings"),
+          data.intendedPayload || undefined
+        );
+      }
+      return await startListingFlowForLandlord(
+        targetLandlordId,
+        targetLandlordName,
+        `✅ *Landlord Account Ready & Signed In!*\n\n`
+      );
     }
 
     // --- SEARCH STEP 1: AWAITING_SEARCH_CATEGORY ---
@@ -982,11 +1711,13 @@ async function processWhatsAppMessageInternal(
       db.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").run(phone);
 
       const isAllLoc = buttonPayload === "SEARCH_LOC_ALL" || lowerText === "all" || lowerText === "any";
-      const cleanQuery = isAllLoc ? "" : text.replace(/^(search|find|show|looking for)\s*/i, "").trim();
+      const cleanQuery = isAllLoc
+        ? ""
+        : text.replace(/^(?:search|find|show|looking\s+for|i\s+want\s+a|i\s+need\s+a|need\s+a)\s+/i, "").trim();
 
       const filters: SearchFilters = cleanQuery
         ? parseNaturalLanguageQuery(cleanQuery)
-        : { rawQuery: "all", category: searchCategory };
+        : { rawQuery: "", category: searchCategory };
 
       filters.category = searchCategory;
       if (searchPropertyType) {
@@ -1453,9 +2184,9 @@ async function processWhatsAppMessageInternal(
             ) VALUES (?, ?, ?, ?, 'Active', ?, ?, ?, ?, ?, ?, ?, 'Call / Whatsapp', ?, ?, ?, ?, ?, ?, ?)
           `);
 
-          const isPremium = data.category === "hospitality" ? 1 : 0;
-          const tier = isPremium ? "paid" : "free";
-          const expiry = isPremium ? new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString() : null;
+          const isPremium = 0;
+          const tier = "free";
+          const expiry = null;
 
           const resolvedCategory = data.category || (
             ["Lodge / Guesthouse", "Hotel", "Lodge", "Guesthouse", "Guest House", "Bed & Breakfast"].includes(data.property_type)
@@ -1538,267 +2269,303 @@ async function processWhatsAppMessageInternal(
   }
 
   // =========================================================================
-  // LANDLORD PROPERTY ANALYTICS (No active session)
+  // WHATSAPP LISTING REPORTING FLOW (No active session)
+  // =========================================================================
+  if (
+    !session && (
+      buttonPayload === "CMD_REPORT_MENU" ||
+      buttonPayload?.startsWith("REPORT_PICK_") ||
+      lowerText === "report" ||
+      lowerText === "report listing" ||
+      /^(?:report|flag)(?:\s+listing)?\s+#?\d+$/i.test(lowerText)
+    )
+  ) {
+    const dispatchedIds = await getConfirmedDispatchedListings(sharedDb, phone);
+    const pickMatch = buttonPayload?.match(/^REPORT_PICK_(\d+)$/);
+    const textReportMatch = lowerText.match(/^(?:report|flag)(?:\s+listing)?\s+#?(\d+)$/i);
+    const targetId = pickMatch
+      ? Number(pickMatch[1])
+      : textReportMatch
+      ? Number(textReportMatch[1])
+      : 0;
+
+    if (targetId > 0) {
+      if (!dispatchedIds.includes(targetId)) {
+        const notDispatchedMsg =
+          `❌ Listing *#${targetId}* was not recently sent to you in this WhatsApp chat.\n\n` +
+          `Please search for properties first, then reply *REPORT [ID]* on a listing card you viewed.`;
+        queuePayload(
+          createButtonMessage(phone, notDispatchedMsg, [
+            { id: "CMD_SEARCH_MENU", title: "🔍 Search Stays" },
+          ])
+        );
+        await dispatchAll();
+        return { phone, action: "REPORT_NOT_DISPATCHED", replyText: notDispatchedMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+
+      const listing = db.prepare(
+        "SELECT id, title, business_name, suburb, verification_status FROM listings WHERE id = ?"
+      ).get(targetId) as any;
+      const status = String(listing?.verification_status || "");
+      if (!listing || status === "Hidden" || status === "Removed" || status === "Delisted") {
+        const unavailMsg = `❌ Listing *#${targetId}* is no longer active on BunkBy.`;
+        queuePayload(createTextMessage(phone, unavailMsg));
+        await dispatchAll();
+        return { phone, action: "REPORT_LISTING_UNAVAILABLE", replyText: unavailMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+
+      const listingTitle = String(listing.business_name || listing.title || `Listing #${targetId}`);
+      const reportSessionPayload = JSON.stringify({
+        reportListingId: targetId,
+        reportListingTitle: listingTitle,
+      });
+      db.prepare(`
+        INSERT INTO chatbot_sessions (phone_number, current_step, collected_data, updated_at)
+        VALUES (?, 'AWAITING_REPORT_DETAILS', ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(phone_number) DO UPDATE SET
+          current_step = 'AWAITING_REPORT_DETAILS',
+          collected_data = excluded.collected_data,
+          updated_at = CURRENT_TIMESTAMP
+      `).run(phone, reportSessionPayload);
+
+      const promptMsg =
+        `🚩 *Report Listing #${targetId}* (${listingTitle})\n\n` +
+        `Please briefly explain why you are reporting this listing _(at least 5 characters, e.g. wrong price, already occupied, misleading photos, suspected scam)_:`;
+      queuePayload(createButtonMessage(phone, promptMsg, [{ id: "BTN_CANCEL", title: "❌ Cancel" }]));
+      await dispatchAll();
+      return { phone, action: "REPORT_PROMPT_DETAILS", step: "AWAITING_REPORT_DETAILS", replyText: promptMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    if (dispatchedIds.length === 0) {
+      const noDispatchedMsg =
+        `🚩 *Report a Listing*\n\n` +
+        `Please search for properties first so we know which property you'd like to report, then reply *REPORT [ID]* (for example: *REPORT 42*).`;
+      queuePayload(
+        createButtonMessage(phone, noDispatchedMsg, [
+          { id: "CMD_SEARCH_MENU", title: "🔍 Search Stays" },
+        ])
+      );
+      await dispatchAll();
+      return { phone, action: "REPORT_NO_DISPATCHED_LISTINGS", replyText: noDispatchedMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    const recentSlice = dispatchedIds.slice(0, 8);
+    const placeholders = recentSlice.map(() => "?").join(", ");
+    const activeRows = db.prepare(
+      `SELECT id, title, business_name, suburb, price
+       FROM listings
+       WHERE id IN (${placeholders})
+         AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed', 'Delisted')`
+    ).all(...recentSlice) as any[];
+
+    if (activeRows.length === 0) {
+      const noneMsg = `🚩 None of your recently viewed listings are currently active. Reply *SEARCH* to browse active properties.`;
+      queuePayload(createButtonMessage(phone, noneMsg, [{ id: "CMD_SEARCH_MENU", title: "🔍 Search Stays" }]));
+      await dispatchAll();
+      return { phone, action: "REPORT_NO_ACTIVE_DISPATCHED", replyText: noneMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    const pickPrompt = `🚩 *Select a Listing to Report*\n\nTap *Choose Listing* below to flag a property you viewed, or reply *REPORT [ID]*:`;
+    queuePayload(
+      createListMessage(
+        phone,
+        "Report Listing",
+        pickPrompt,
+        "Choose Listing",
+        [
+          {
+            title: "Recently Viewed Properties",
+            rows: activeRows.slice(0, 8).map((r) => ({
+              id: `REPORT_PICK_${r.id}`,
+              title: `#${r.id} ${String(r.business_name || r.title || "Property").slice(0, 16)}`,
+              description: `${r.suburb || "Zimbabwe"} · $${r.price}`,
+            })),
+          },
+          {
+            title: "Options",
+            rows: [{ id: "BTN_CANCEL", title: "❌ Cancel", description: "Return to main menu" }],
+          },
+        ],
+        "Reply CANCEL anytime to exit"
+      )
+    );
+    await dispatchAll();
+    return { phone, action: "REPORT_PICKER_SENT", replyText: pickPrompt, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+  }
+
+  // =========================================================================
+  // LANDLORD COMMANDS (LIST, ANALYTICS, MY LISTINGS / DELETE)
+  // Authenticated via persistent 30-day WhatsApp sessions (PIN once)
   // =========================================================================
   const analyticsCmd = !session ? parseWhatsAppAnalyticsCommand(text, buttonPayload) : null;
-  if (analyticsCmd) {
-    const analyticsDb = createEngineAnalyticsAdapter(db);
-    const verified = await verifyWhatsAppAnalyticsLandlord(analyticsDb, phone);
+  const isListCmd =
+    !session && (
+      lowerText === "list" ||
+      lowerText === "post" ||
+      lowerText === "register" ||
+      lowerText === "add room" ||
+      lowerText === "new listing" ||
+      lowerText === "host" ||
+      buttonPayload === "CMD_START_LISTING" ||
+      buttonPayload === "CMD_LIST"
+    );
+  const isMyListingsCmd =
+    !session && (
+      buttonPayload === "CMD_MY_LISTINGS" ||
+      buttonPayload === "CMD_DELETE_LISTINGS" ||
+      buttonPayload?.startsWith("DEL_PROMPT_") ||
+      buttonPayload?.startsWith("DEL_CONFIRM_") ||
+      lowerText === "my listings" ||
+      lowerText === "delete" ||
+      lowerText === "delete listing" ||
+      lowerText === "remove listing" ||
+      lowerText === "manage listings" ||
+      lowerText.startsWith("delete ") ||
+      lowerText.startsWith("del ")
+    );
 
-    if (!verified.authorized || !verified.landlordId) {
-      const authMsg =
-        `🔐 *Landlord Verification Required*\n\n` +
-        `Your WhatsApp number (${phone}) is not currently linked to a verified or registered BunkBy landlord account.\n\n` +
-        `To access property analytics on WhatsApp:\n` +
-        `1. Create or log in to your landlord account at https://bunkby.com/ using this exact phone number.\n` +
-        `2. Complete your Security PIN or landlord verification.\n\n` +
-        `Once verified, reply *MY STATS* anytime!`;
+  if (isListCmd || analyticsCmd || isMyListingsCmd) {
+    const intendedAction = isListCmd ? "LIST" : analyticsCmd ? "ANALYTICS" : "MY_LISTINGS";
+
+    const activeWaSession = await getActiveWhatsAppLandlordSession(sharedDb, {
+      rawPhone: phone,
+      sealingSecret,
+      fallbackSealingSecrets,
+      touch: true,
+      onDiagnostic: handleSessionDiagnostic,
+    });
+
+    if (activeWaSession) {
+      if (intendedAction === "ANALYTICS" && analyticsCmd) {
+        return await runAnalyticsCommand(analyticsCmd, activeWaSession.id, activeWaSession.isAdmin);
+      }
+      if (intendedAction === "MY_LISTINGS") {
+        return await runMyListingsCommand(activeWaSession.id, text, buttonPayload);
+      }
+      return await startListingFlowForLandlord(activeWaSession.id, activeWaSession.name);
+    }
+
+    const existingLandlord = await findLandlordByPhone(sharedDb, phone);
+    if (!existingLandlord) {
+      if (intendedAction === "LIST") {
+        const regSeed = JSON.stringify({
+          intendedAction: "LIST",
+          phone_number: phone,
+        });
+        db.prepare(`
+          INSERT INTO chatbot_sessions (phone_number, current_step, collected_data, updated_at)
+          VALUES (?, 'AWAITING_REG_FULLNAME', ?, CURRENT_TIMESTAMP)
+          ON CONFLICT(phone_number) DO UPDATE SET
+            current_step = 'AWAITING_REG_FULLNAME',
+            collected_data = excluded.collected_data,
+            updated_at = CURRENT_TIMESTAMP
+        `).run(phone, regSeed);
+
+        const regMsg =
+          `🏡 *Create Your BunkBy Landlord Account*\n\n` +
+          `We'll set up your account using your WhatsApp number (+${canonicalPhone || phone.replace(/\D/g, "")}).\n\n` +
+          `*Step 1 of 3:* Please reply with your *Full Name* (e.g. *Tendai Moyo*):`;
+        queuePayload(createButtonMessage(phone, regMsg, [{ id: "BTN_CANCEL", title: "❌ Cancel" }]));
+        await dispatchAll();
+        return { phone, action: "REG_PROMPT_FULLNAME", step: "AWAITING_REG_FULLNAME", replyText: regMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+
+      const noAccMsg =
+        `🔐 *No Landlord Account Found*\n\n` +
+        `Your WhatsApp number (${phone}) does not have a BunkBy landlord account yet.\n\n` +
+        `Tap *Post Property* to register your landlord account in 3 quick steps and start managing listings & analytics!`;
       queuePayload(
-        createButtonMessage(phone, authMsg, [
+        createButtonMessage(phone, noAccMsg, [
           { id: "CMD_START_LISTING", title: "🏡 Post Property" },
           { id: "CMD_SEARCH_MENU", title: "🔍 Search Stays" },
         ])
       );
       await dispatchAll();
-      return { phone, action: "ANALYTICS_AUTH_REQUIRED", replyText: authMsg, outboundPayloads };
+      return { phone, action: "LANDLORD_ACCOUNT_REQUIRED", replyText: noAccMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
     }
 
-    if (analyticsCmd.kind === "PROPERTY_HELP") {
-      const helpMsg =
-        `📊 *BunkBy Property Analytics*\n\n` +
-        `To view analytics for a specific listing, reply:\n` +
-        `• *PROPERTY STATS [ID]* (e.g. *PROPERTY STATS 12*)\n\n` +
-        `Or check your overall performance:\n` +
-        `• *MY STATS*\n` +
-        `• *TODAY STATS*\n` +
-        `• *WEEKLY REPORT*\n` +
-        `• *MONTHLY REPORT*`;
-      queuePayload(
-        createButtonMessage(phone, helpMsg, [
-          { id: "CMD_MY_STATS", title: "📊 My Stats" },
-          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
-        ])
-      );
+    const statusLower = String(existingLandlord.verification_status || "").toLowerCase().trim();
+    if (statusLower === "suspended" || statusLower === "banned" || statusLower === "removed") {
+      const suspMsg = `⛔ Your BunkBy landlord account is currently suspended. Please contact BunkBy support.`;
+      queuePayload(createTextMessage(phone, suspMsg));
       await dispatchAll();
-      return { phone, action: "ANALYTICS_HELP", replyText: helpMsg, outboundPayloads };
+      return { phone, action: "LANDLORD_SUSPENDED", replyText: suspMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
     }
 
-    if (analyticsCmd.kind === "PROPERTY") {
-      const result = await getLandlordAnalytics(analyticsDb, {
-        requesterId: verified.landlordId,
-        isAdmin: Boolean(verified.isAdmin),
-        filterListingId: analyticsCmd.listingId,
+    if (!existingLandlord.account_pin || String(existingLandlord.account_pin).trim() === "") {
+      const resetRes = issueLandlordPinResetCodeSync(db, phone);
+      if (!resetRes.ok) {
+        const failMsg =
+          resetRes.reason === "RATE_LIMITED"
+            ? `⏳ *Too many verification attempts.* Please wait ${resetRes.retryMinutes || 15} minutes before verifying ownership.`
+            : `⚠️ Unable to initiate ownership verification right now.`;
+        queuePayload(createTextMessage(phone, failMsg));
+        await dispatchAll();
+        return { phone, action: "UNPINNED_OTP_ISSUE_FAILED", replyText: failMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+
+      const otpState = JSON.stringify({
+        landlordId: Number(existingLandlord.id),
+        landlordName: String(existingLandlord.full_name || input.name || "Landlord"),
+        intendedAction,
+        intendedText: text,
+        intendedPayload: buttonPayload || "",
       });
+      db.prepare(`
+        INSERT INTO chatbot_sessions (phone_number, current_step, collected_data, updated_at)
+        VALUES (?, 'AWAITING_UNPINNED_OTP', ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(phone_number) DO UPDATE SET
+          current_step = 'AWAITING_UNPINNED_OTP',
+          collected_data = excluded.collected_data,
+          updated_at = CURRENT_TIMESTAMP
+      `).run(phone, otpState);
 
-      if (result.notFound) {
-        const notFoundMsg = `⚠️ Property #${analyticsCmd.listingId} was not found.\n\nReply *MY LISTINGS* to view your properties and their IDs.`;
-        queuePayload(
-          createButtonMessage(phone, notFoundMsg, [
-            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
-            { id: "CMD_MY_STATS", title: "📊 My Stats" },
-          ])
-        );
-        await dispatchAll();
-        return { phone, action: "ANALYTICS_NOT_FOUND", replyText: notFoundMsg, outboundPayloads };
-      }
-
-      if (result.forbidden || result.properties.length === 0) {
-        const forbiddenMsg =
-          `⛔ *Access Denied*\n\n` +
-          `You can only view analytics for properties owned by your verified BunkBy landlord account.\n\n` +
-          `Reply *MY STATS* or *MY LISTINGS* to check your own properties.`;
-        queuePayload(
-          createButtonMessage(phone, forbiddenMsg, [
-            { id: "CMD_MY_STATS", title: "📊 My Stats" },
-            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
-          ])
-        );
-        await dispatchAll();
-        return { phone, action: "ANALYTICS_FORBIDDEN", replyText: forbiddenMsg, outboundPayloads };
-      }
-
-      const reportMsg = formatWhatsAppPropertyReport(result.properties[0], "ALL");
-      queuePayload(
-        createButtonMessage(phone, reportMsg, [
-          { id: "CMD_MY_STATS", title: "📊 Portfolio Stats" },
-          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
-        ])
-      );
+      const otpMsg =
+        `🔐 *Account Security Verification Required*\n\n` +
+        `Your BunkBy landlord account (*${existingLandlord.full_name || "Landlord"}*) does not have a Security PIN set yet.\n\n` +
+        `To verify ownership and set your PIN, reply with this 6-digit verification code:\n\n` +
+        `*${resetRes.code}*\n\n` +
+        `_(Valid for ${resetRes.expiresMinutes} minutes, single use only)_`;
+      queuePayload(createButtonMessage(phone, otpMsg, [{ id: "BTN_CANCEL", title: "❌ Cancel" }]));
       await dispatchAll();
-      return { phone, action: "ANALYTICS_PROPERTY_REPORT", replyText: reportMsg, outboundPayloads };
+      return { phone, action: "UNPINNED_OTP_SENT", step: "AWAITING_UNPINNED_OTP", replyText: otpMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
     }
 
-    const focus =
-      analyticsCmd.kind === "TODAY"
-        ? "TODAY"
-        : analyticsCmd.kind === "WEEKLY"
-        ? "WEEKLY"
-        : analyticsCmd.kind === "MONTHLY"
-        ? "MONTHLY"
-        : "ALL";
-    const result = await getLandlordAnalytics(analyticsDb, {
-      requesterId: verified.landlordId,
-      isAdmin: Boolean(verified.isAdmin),
+    const authState = JSON.stringify({
+      landlordId: Number(existingLandlord.id),
+      landlordName: String(existingLandlord.full_name || input.name || "Landlord"),
+      intendedAction,
+      intendedText: text,
+      intendedPayload: buttonPayload || "",
+      pinAttempts: 0,
     });
-    const reportMsg = formatWhatsAppPortfolioReport(result, focus);
+    db.prepare(`
+      INSERT INTO chatbot_sessions (phone_number, current_step, collected_data, updated_at)
+      VALUES (?, 'AWAITING_LANDLORD_PIN_AUTH', ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(phone_number) DO UPDATE SET
+        current_step = 'AWAITING_LANDLORD_PIN_AUTH',
+        collected_data = excluded.collected_data,
+        updated_at = CURRENT_TIMESTAMP
+    `).run(phone, authState);
+
+    const pinPromptMsg =
+      `🔐 *Landlord Sign-In*\n\n` +
+      `Welcome back, *${existingLandlord.full_name || "Landlord"}*!\n` +
+      `Enter your *4 to 8 digit Security PIN* once to sign in (your WhatsApp session stays logged in for up to 30 days):`;
     queuePayload(
-      createButtonMessage(phone, reportMsg, [
-        { id: "CMD_TODAY_STATS", title: "📅 Today Stats" },
-        { id: "CMD_WEEKLY_REPORT", title: "📈 Weekly Report" },
-        { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+      createButtonMessage(phone, pinPromptMsg, [
+        { id: "CMD_RESET_PIN", title: "🔑 Forgot PIN" },
+        { id: "BTN_CANCEL", title: "❌ Cancel" },
       ])
     );
     await dispatchAll();
-    return { phone, action: `ANALYTICS_${focus}_REPORT`, replyText: reportMsg, outboundPayloads };
-  }
-
-  // =========================================================================
-  // MY LISTINGS / DELETE MANAGEMENT (No active session)
-  // =========================================================================
-  if (
-    !session && (
-      buttonPayload === "CMD_MY_LISTINGS" ||
-      buttonPayload?.startsWith("DEL_PROMPT_") ||
-      buttonPayload?.startsWith("DEL_CONFIRM_") ||
-      lowerText === "my listings" ||
-      lowerText.startsWith("delete ")
-    )
-  ) {
-    const confirmMatch = buttonPayload?.match(/^DEL_CONFIRM_(\d+)$/);
-    const promptMatch = buttonPayload?.match(/^DEL_PROMPT_(\d+)$/);
-    const textDelMatch = lowerText.match(/^delete\s+(\d+)$/);
-
-    if (confirmMatch) {
-      const delId = Number(confirmMatch[1]);
-      db.prepare("UPDATE listings SET verification_status = 'Delisted' WHERE id = ? AND (landlord_id = ? OR contact_phone = ?)")
-        .run(delId, phoneId, phone);
-      const delMsg = `🗑️ *Listing #${delId} has been removed from BunkBy.*`;
-      queuePayload(
-        createButtonMessage(
-          phone,
-          delMsg,
-          [
-            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
-            { id: "CMD_START_LISTING", title: "🏡 Post Property" },
-            { id: "CMD_SEARCH_MENU", title: "🔍 Search Stays" }
-          ]
-        )
-      );
-      await dispatchAll();
-      return { phone, action: "LISTING_DELETED", replyText: delMsg, outboundPayloads };
-    }
-
-    if (promptMatch || textDelMatch) {
-      const targetId = Number(promptMatch ? promptMatch[1] : textDelMatch![1]);
-      const target = db.prepare("SELECT id, title, suburb FROM listings WHERE id = ? AND verification_status != 'Delisted' AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed') AND (landlord_id = ? OR contact_phone = ?)")
-        .get(targetId, phoneId, phone) as any;
-      if (!target) {
-        const notFoundMsg = `⚠️ Listing #${targetId} was not found under your phone number.`;
-        queuePayload(createTextMessage(phone, notFoundMsg));
-        await dispatchAll();
-        return { phone, action: "DELETE_NOT_FOUND", replyText: notFoundMsg, outboundPayloads };
-      }
-      const confirmPrompt = `⚠️ *Confirm Deletion of Listing #${target.id}*\n\n"${target.title}" in ${target.suburb}\n\nAre you sure?`;
-      queuePayload(
-        createButtonMessage(
-          phone,
-          confirmPrompt,
-          [
-            { id: `DEL_CONFIRM_${target.id}`, title: "🗑️ Yes, Delete" },
-            { id: "CMD_MY_LISTINGS", title: "❌ Cancel / Keep" }
-          ]
-        )
-      );
-      await dispatchAll();
-      return { phone, action: "DELETE_CONFIRMATION_PROMPT", replyText: confirmPrompt, outboundPayloads };
-    }
-
-    const candidates = normalizePhoneCandidates(phone);
-    const idPlaceholders = candidates.length > 0 ? candidates.map(() => "?").join(", ") : "?";
-    const queryCandidates = candidates.length > 0 ? candidates : [phoneId];
-    const items = db.prepare(
-      `SELECT id, title, suburb, price, rent_cycle FROM listings
-       WHERE verification_status != 'Delisted'
-         AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')
-         AND (landlord_id IN (${idPlaceholders}) OR contact_phone = ? OR contact_phone LIKE ?)
-       ORDER BY id DESC LIMIT 10`
-    ).all(...queryCandidates, phone, `%${phone.replace(/\D/g, "").slice(-9)}%`) as any[];
-
-    if (items.length === 0) {
-      const emptyMsg = "📋 *You currently have no active listings on BunkBy.*\n\nWould you like to post a property?";
-      queuePayload(
-        createButtonMessage(
-          phone,
-          emptyMsg,
-          [
-            { id: "CMD_START_LISTING", title: "🏡 Post Property" },
-            { id: "CMD_SEARCH_MENU", title: "🔍 Search Stays" }
-          ]
-        )
-      );
-      await dispatchAll();
-      return { phone, action: "NO_MY_LISTINGS", replyText: emptyMsg, outboundPayloads };
-    }
-
-    const itemIds = items.map((i) => Number(i.id)).filter((id) => Number.isInteger(id) && id > 0);
-    const viewCounts = await getPublicListingViewCounts(createEngineAnalyticsAdapter(db), itemIds);
-
-    let listSummary = `📋 *Your Active BunkBy Listings (${items.length}):*\n\n`;
-    for (const item of items) {
-      const views = viewCounts[String(item.id)] || 0;
-      listSummary += `• *#${item.id}*: ${item.title} (${item.suburb}) - $${item.price}/${item.rent_cycle || "Month"} · ${views} views\n`;
-    }
-    listSummary += `\nReply *PROPERTY STATS [ID]* or *MY STATS* for analytics, or *delete [id]* to remove:`;
-    queuePayload(
-      createButtonMessage(
-        phone,
-        listSummary,
-        [
-          { id: "CMD_MY_STATS", title: "📊 My Stats" },
-          { id: `DEL_PROMPT_${items[0].id}`, title: `🗑️ Delete #${items[0].id}` },
-          { id: "CMD_START_LISTING", title: "🏡 Add Listing" }
-        ]
-      )
-    );
-    await dispatchAll();
-    return { phone, action: "MY_LISTINGS_LISTED", replyText: listSummary, outboundPayloads };
+    return { phone, action: "LANDLORD_PIN_PROMPT", step: "AWAITING_LANDLORD_PIN_AUTH", replyText: pinPromptMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
   }
 
   // =========================================================================
   // SEARCH / RETRIEVAL FLOW (Only when NO active session is running!)
   // =========================================================================
-  const isSearchIntent =
-    !session && (
-      buttonPayload?.startsWith("PAGE_") ||
-      buttonPayload?.startsWith("SEARCH_") ||
-      buttonPayload === "CMD_SEARCH_MENU" ||
-      buttonPayload === "CMD_SEARCH" ||
-      lowerText.startsWith("search") ||
-      lowerText.startsWith("find") ||
-      lowerText.startsWith("show") ||
-      lowerText.startsWith("looking for") ||
-      lowerText.includes("all available") ||
-      lowerText.includes("all properties") ||
-      lowerText.includes("properties") ||
-      lowerText.includes("accommodation") ||
-      lowerText.includes("zimbabwe") ||
-      lowerText.includes("mount pleasant") ||
-      lowerText.includes("mt pleasant") ||
-      lowerText.includes("room") ||
-      lowerText.includes("cottage") ||
-      lowerText.includes("lodge") ||
-      lowerText.includes("apartment") ||
-      lowerText.includes("shop") ||
-      lowerText.includes("warehouse") ||
-      lowerText.includes("office") ||
-      lowerText.includes("stall") ||
-      lowerText.includes("table") ||
-      lowerText.includes("commercial") ||
-      lowerText.includes("student") ||
-      lowerText.includes("hostel") ||
-      lowerText.includes("in ") ||
-      lowerText.includes("under ")
-    );
+  const isSearchIntent = !session && detectWhatsAppSearchIntent(text, buttonPayload);
 
   if (isSearchIntent) {
     // Open guided search 4-category list menu when user taps Search or types "search"
@@ -1840,7 +2607,30 @@ async function processWhatsAppMessageInternal(
     if (buttonPayload?.startsWith("PAGE_")) {
       const parsedPage = parseSearchPaginationId(buttonPayload);
       if (parsedPage) {
-        const filters: SearchFilters = parsedPage.query
+        const storedState = db
+          .prepare("SELECT filters_json, dispatched_count FROM whatsapp_search_state WHERE phone_number = ?")
+          .get(phone) as any;
+        let restoredFilters: SearchFilters | null = null;
+        if (storedState?.filters_json) {
+          try {
+            const parsedStored = JSON.parse(storedState.filters_json) as SearchFilters;
+            const storedCat = parsedStored.category && parsedStored.category !== "all" ? parsedStored.category : "";
+            const storedProp = parsedStored.propertyType || "";
+            const storedQ = String(parsedStored.rawQuery || "").trim().slice(0, 80).toLowerCase();
+            const pageQ = parsedPage.query.trim().slice(0, 80).toLowerCase();
+            const sameCat = (parsedPage.category || "").toLowerCase() === storedCat.toLowerCase();
+            const sameProp = (parsedPage.propertyType || "").toLowerCase() === storedProp.toLowerCase();
+            if (sameCat && sameProp && (!pageQ || storedQ.startsWith(pageQ) || pageQ === storedQ)) {
+              restoredFilters = parsedStored;
+            }
+          } catch {
+            restoredFilters = null;
+          }
+        }
+
+        const filters: SearchFilters = restoredFilters
+          ? { ...restoredFilters }
+          : parsedPage.query
           ? parseNaturalLanguageQuery(parsedPage.query)
           : { rawQuery: "", category: "all" };
         if (parsedPage.category) {
@@ -1851,7 +2641,7 @@ async function processWhatsAppMessageInternal(
         }
         return await executeAndSendSearchPage({
           filters,
-          displayQuery: parsedPage.query,
+          displayQuery: String(restoredFilters?.rawQuery ?? parsedPage.query),
           categoryLabel: parsedPage.propertyType || (parsedPage.category || undefined),
           requestedOffset: parsedPage.offset,
           pagePayloadId: buttonPayload
@@ -1881,7 +2671,7 @@ async function processWhatsAppMessageInternal(
     `🔍 *Find Accommodation:* Tap *Search Stays* or send a location (e.g. _"cottage in Avondale under $250"_)\n` +
     `🏡 *List a Property:* Tap *Post a Listing* or send *LIST*\n` +
     `📋 *Account & Analytics:* Tap *My Listings* or send *MY STATS*\n` +
-    `🔐 *Account Recovery:* Send *RESET PIN*\n` +
+    `🔐 *Account Recovery:* Send *RESET PIN* | *LOGOUT* to sign out\n` +
     `❓ *Help:* Send *HELP* or *CANCEL* anytime`;
 
   queuePayload(
@@ -1903,6 +2693,8 @@ async function processWhatsAppMessageInternal(
     phone,
     action: "WELCOME_MENU",
     replyText: welcomeMsg,
-    outboundPayloads
+    outboundPayloads,
+    diagnosticSessionStep,
+    diagnosticIsReportInput,
   };
 }

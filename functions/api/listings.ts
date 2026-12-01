@@ -1,63 +1,78 @@
 import { createD1AnalyticsAdapter, getPublicListingViewCounts } from "../../shared/analytics";
+import {
+  compareListingsNewest,
+  isPublicListingEligible,
+  publicActiveListingSqlWhere,
+} from "../../shared/listingSearch";
+import { resolveListingCategory } from "../../shared/listingStatus";
+import { getAuthenticatedLandlord, jsonError } from "../_lib/security";
 
 export async function onRequestGet({ env }) {
   try {
     const { results } = await env.DB.prepare(`
       SELECT 
         listings.*, 
-        landlords.full_name as landlordName 
+        landlords.full_name as landlordName,
+        landlords.verification_status as landlordVerificationStatus
       FROM listings 
       LEFT JOIN landlords ON listings.landlord_id = landlords.id 
-      WHERE listings.verification_status != 'Delisted'
-        AND COALESCE(listings.verification_status, 'Active') NOT IN ('Hidden', 'Removed')
-      ORDER BY listings.created_at DESC
+      WHERE ${publicActiveListingSqlWhere("listings")}
+      ORDER BY listings.created_at DESC, listings.id DESC
     `).all();
 
-    const listingIds = (results || [])
+    const eligibleRows = (results || []).filter((row: any) => isPublicListingEligible(row));
+
+    const listingIds = eligibleRows
       .map((r: any) => Number(r.id))
       .filter((id: number) => Number.isInteger(id) && id > 0);
     const viewCounts = await getPublicListingViewCounts(createD1AnalyticsAdapter(env.DB), listingIds);
 
-    const mappedListings = results.map((row: any) => {
-      const { reports_count: _privateReportsCount, ...publicRow } = row;
-      return {
-        ...publicRow,
-        category: row.category || (
-          ["Lodge / Guesthouse", "Hotel", "Lodge", "Guesthouse", "Bed & Breakfast"].includes(row.property_type)
-            ? "hospitality"
-            : ["Commercial", "Shop", "Warehouse", "Table"].includes(row.property_type)
-            ? "commercial"
-            : ["Student Hostel", "Boarding House", "Single Student Room", "Shared Student Room"].includes(row.property_type) || row.tenant_type === "Student"
-            ? "student"
-            : "residential"
-        ),
-        businessName: row.business_name || null,
-        frequency: row.rent_cycle,
-        propertyType: row.property_type,
-        tenantType: row.tenant_type,
-        amenities: typeof row.amenities === "string" ? JSON.parse(row.amenities || "[]") : (row.amenities || []),
-        contactMethod: row.contact_method,
-        phone: row.contact_phone,
-        images: (() => {
-          if (!row.image_url) return [];
-          const str = String(row.image_url).trim();
-          if (str.startsWith("[")) {
-            try {
-              const arr = JSON.parse(str);
-              if (Array.isArray(arr)) return arr;
-            } catch (_) {}
-          }
-          return [str];
-        })(),
-        status: row.verification_status,
-        createdAt: row.created_at,
-        leadsCount: row.leads_count,
-        viewsCount: viewCounts[String(row.id)] || 0,
-        isPremium: Boolean(row.is_premium),
-        listingTier: row.listing_tier || (row.is_premium ? "paid" : "free"),
-        expiryDate: row.expiry_date
-      };
-    });
+    const mappedListings = eligibleRows
+      .map((row: any) => {
+        const { reports_count: _privateReportsCount, ...publicRow } = row;
+        return {
+          ...publicRow,
+          category: row.category || (
+            ["Lodge / Guesthouse", "Hotel", "Lodge", "Guesthouse", "Bed & Breakfast"].includes(row.property_type)
+              ? "hospitality"
+              : ["Commercial", "Shop", "Warehouse", "Table"].includes(row.property_type)
+              ? "commercial"
+              : ["Student Hostel", "Boarding House", "Single Student Room", "Shared Student Room"].includes(row.property_type) || row.tenant_type === "Student"
+              ? "student"
+              : "residential"
+          ),
+          businessName: row.business_name || null,
+          frequency: row.rent_cycle,
+          propertyType: row.property_type,
+          tenantType: row.tenant_type,
+          amenities: typeof row.amenities === "string" ? JSON.parse(row.amenities || "[]") : (row.amenities || []),
+          contactMethod: row.contact_method,
+          phone: row.contact_phone,
+          isVerifiedLandlord: Boolean(
+            row.landlordVerificationStatus === "verified" ||
+              row.landlordVerificationStatus === "approved"
+          ),
+          images: (() => {
+            if (!row.image_url) return [];
+            const str = String(row.image_url).trim();
+            if (str.startsWith("[")) {
+              try {
+                const arr = JSON.parse(str);
+                if (Array.isArray(arr)) return arr;
+              } catch (_) {}
+            }
+            return [str];
+          })(),
+          status: row.verification_status,
+          createdAt: row.created_at,
+          leadsCount: row.leads_count,
+          viewsCount: viewCounts[String(row.id)] || 0,
+          isPremium: Boolean(row.is_premium),
+          listingTier: row.listing_tier || (row.is_premium ? "paid" : "free"),
+          expiryDate: row.expiry_date
+        };
+      })
+      .sort(compareListingsNewest);
 
     return new Response(JSON.stringify({ listings: mappedListings }), { headers: { "Content-Type": "application/json" } });
   } catch (error) {
@@ -106,11 +121,47 @@ function extractRealListingImages(rawImageUrl: unknown, rawImages: unknown): str
 
 export async function onRequestPost({ request, env }) {
   try {
-    const data = await request.json();
+    let data: any;
+    try {
+      data = await request.json();
+    } catch {
+      return jsonError("Invalid JSON request body.", 400);
+    }
+
+    const requester = await getAuthenticatedLandlord(request, env, data?.token);
+    if (!requester) {
+      return jsonError(
+        "Unauthorized: Valid landlord authentication token is required to publish a listing.",
+        401
+      );
+    }
+
     const {
-      title, suburb, price, landlord_id, verification_status, image_url, images, landmark, city, deposit, property_type, tenant_type, rent_cycle, contact_method, contact_phone, amenities,
-      category, business_name, businessName, is_premium, isPremium, listing_tier, listingTier, expiry_date, expiryDate
-    } = data;
+      title,
+      suburb,
+      price,
+      image_url,
+      images,
+      landmark,
+      city,
+      deposit,
+      property_type,
+      tenant_type,
+      rent_cycle,
+      contact_method,
+      contact_phone,
+      amenities,
+      category,
+      business_name,
+      businessName,
+    } = data || {};
+
+    const cleanTitle = String(title || "").trim();
+    const cleanSuburb = String(suburb || "").trim();
+    const numericPrice = Number(price);
+    if (!cleanTitle || !cleanSuburb || !Number.isFinite(numericPrice) || numericPrice < 0) {
+      return jsonError("Title, suburb, and a valid non-negative price are required.", 400);
+    }
 
     const realImages = extractRealListingImages(image_url, images);
     if (realImages.length === 0) {
@@ -123,20 +174,21 @@ export async function onRequestPost({ request, env }) {
       );
     }
     const sanitizedImageUrl = realImages.length > 1 ? JSON.stringify(realImages) : realImages[0];
-    
-    const resolvedCategory = category || (
-      ["Lodge / Guesthouse", "Hotel", "Lodge", "Guesthouse", "Bed & Breakfast"].includes(property_type)
-        ? "hospitality"
-        : ["Commercial", "Shop", "Warehouse", "Table", "Office"].includes(property_type)
-        ? "commercial"
-        : ["Student Hostel", "Boarding House", "Single Student Room", "Shared Student Room"].includes(property_type) || tenant_type === "Student"
-        ? "student"
-        : "residential"
-    );
+
+    const resolvedCategory = resolveListingCategory({
+      category,
+      propertyType: property_type,
+      tenantType: tenant_type,
+    });
     const resolvedBusinessName = business_name || businessName || null;
+
+    // Server-controlled fields: never trust client-supplied landlord_id, verification_status,
+    // is_premium, listing_tier, or expiry_date.
+    const ownerLandlordId = requester.id;
+    const initialVerificationStatus = "Active";
     const resolvedIsPremium = 0;
     const resolvedTier = "free";
-    const resolvedExpiry = expiry_date || expiryDate || (resolvedIsPremium ? new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString() : null);
+    const resolvedExpiry = null;
 
     // Amenities stringified as checklist
     const amenitiesStr = typeof amenities === "string" ? amenities : JSON.stringify(amenities || []);
@@ -154,18 +206,18 @@ export async function onRequestPost({ request, env }) {
     } catch (_) {}
 
     const valuesMap: Record<string, any> = {
-      title,
-      suburb,
-      price: Number(price),
-      landlord_id: landlord_id || null,
-      verification_status: verification_status || 'Active',
+      title: cleanTitle,
+      suburb: cleanSuburb,
+      price: numericPrice,
+      landlord_id: ownerLandlordId,
+      verification_status: initialVerificationStatus,
       image_url: sanitizedImageUrl,
       landmark: landmark || null,
       city: city || null,
       deposit: Number(deposit || 0),
       property_type: property_type || null,
       tenant_type: tenant_type || null,
-      rent_cycle: rent_cycle || 'Month',
+      rent_cycle: rent_cycle || "Month",
       contact_method: contact_method || null,
       contact_phone: contact_phone || null,
       amenities: amenitiesStr,
@@ -173,19 +225,29 @@ export async function onRequestPost({ request, env }) {
       business_name: resolvedBusinessName,
       is_premium: resolvedIsPremium,
       listing_tier: resolvedTier,
-      expiry_date: resolvedExpiry
+      expiry_date: resolvedExpiry,
     };
 
-    const targetCols = cols.filter(c => valuesMap[c] !== undefined);
+    const targetCols = cols.filter((c) => valuesMap[c] !== undefined);
     const placeholders = targetCols.map(() => "?").join(", ");
-    const bindValues = targetCols.map(c => valuesMap[c]);
+    const bindValues = targetCols.map((c) => valuesMap[c]);
 
     const result = await env.DB.prepare(`
       INSERT INTO listings (${targetCols.join(", ")})
       VALUES (${placeholders})
     `).bind(...bindValues).run();
 
-    return new Response(JSON.stringify({ success: true, id: result.meta.last_row_id }), { headers: { "Content-Type": "application/json" } });
+    return new Response(
+      JSON.stringify({
+        success: true,
+        id: result.meta.last_row_id,
+        landlord_id: ownerLandlordId,
+        status: initialVerificationStatus,
+        isPremium: false,
+        listingTier: resolvedTier,
+      }),
+      { status: 201, headers: { "Content-Type": "application/json" } }
+    );
   } catch (error) {
     return new Response(JSON.stringify({ error: error.message }), { status: 500, headers: { "Content-Type": "application/json" } });
   }

@@ -10,22 +10,61 @@
  * 5. Prompt Webhook Acknowledgment with Retry Deduplication
  */
 
-import { issueLandlordPinResetCode } from "../_lib/security";
+import {
+  createD1SharedAdapter,
+  ensureLandlordAuthColumns,
+  establishWhatsAppLandlordSession,
+  findLandlordByPhone,
+  getActiveWhatsAppLandlordSession,
+  getLandlordPhoneIdCandidates,
+  hashPinPbkdf2,
+  issueLandlordPinResetCode,
+  needsPinHashUpgrade,
+  requireAdmin,
+  resolveSessionSealingConfig,
+  revokeAllLandlordSessions,
+  verifyAndConsumeLandlordPinResetCode,
+  verifyPinWebCrypto,
+  type WhatsAppSessionDiagnostic,
+} from "../_lib/security";
+import { normalizeCanonicalWhatsAppPhone } from "../../shared/auth";
 import {
   resolveMetaAppSecret,
   verifyMetaWebhookSignature,
 } from "../../shared/webhookSecurity";
 import {
   createD1AnalyticsAdapter,
+  deriveWhatsAppVisitorId,
+  ensureWhatsAppOutboundDispatchesTable,
   formatWhatsAppPortfolioReport,
   formatWhatsAppPropertyReport,
   getLandlordAnalytics,
   getPublicListingViewCounts,
+  MetaWebhookStatusEvent,
   parseWhatsAppAnalyticsCommand,
-  verifyWhatsAppAnalyticsLandlord,
+  processMetaDeliveryStatusUpdates,
+  recordWhatsAppOutboundDispatch,
 } from "../../shared/analytics";
+import {
+  appendConfirmedDispatchedListings,
+  ensureWhatsAppContactsTable,
+  getConfirmedDispatchedListings,
+  redactDiagnosticText,
+  upsertWhatsAppContact,
+} from "../../shared/whatsappContacts";
+import { submitWhatsAppListingReport } from "../../shared/whatsappReports";
+import {
+  DEFAULT_WHATSAPP_SEARCH_PAGE_SIZE,
+  detectWhatsAppSearchIntent,
+  executeHardenedListingSearch,
+  isPublicListingEligible,
+  parseNaturalLanguageSearchQuery,
+  publicActiveListingSqlWhere,
+  type HardenedSearchResult,
+  type UnifiedSearchFilters,
+} from "../../shared/listingSearch";
 
-const SEARCH_PAGE_SIZE = 5;
+const SEARCH_PAGE_SIZE = DEFAULT_WHATSAPP_SEARCH_PAGE_SIZE;
 
 interface Env {
   DB: any;
@@ -35,6 +74,9 @@ interface Env {
   WHATSAPP_BUSINESS_ACCOUNT_ID?: string;
   WHATSAPP_APP_SECRET?: string;
   META_APP_SECRET?: string;
+  REPORT_HASH_SECRET?: string;
+  SESSION_SEALING_SECRET?: string;
+  SESSION_SEALING_PREVIOUS_SECRETS?: string;
 }
 
 interface ParsedMessage {
@@ -43,6 +85,7 @@ interface ParsedMessage {
   messageId: string;
   name: string;
   isStatusUpdate: boolean;
+  statuses?: MetaWebhookStatusEvent[];
   type: string;
   buttonPayload?: string;
   mediaId?: string;
@@ -99,8 +142,13 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
     }
   }
 
-  // 2. Safe Diagnostics endpoint via query param (?diagnostics=true)
+  // 2. Admin-protected Diagnostics endpoint via query param (?diagnostics=true)
   if (url.searchParams.has("diagnostics")) {
+    const auth = await requireAdmin(request, env);
+    if ("response" in auth) {
+      return auth.response;
+    }
+
     let recentEvents: any[] = [];
     if (env.DB) {
       try {
@@ -125,18 +173,28 @@ export async function onRequestGet({ request, env }: { request: Request; env: En
       ? `${activeToken.slice(0, 4)}...${activeToken.slice(-4)} (len:${activeToken.length})`
       : (activeToken ? "present_short" : "missing");
 
-    return jsonResponse({
-      status: "online",
-      service: "BunkBy WhatsApp Cloudflare Pages Function",
-      version: "2026-10-21_diagnostic_v20_global_commercial_seo_prompts",
-      metaConfigured: Boolean(activeToken && activePhoneId),
-      hasAccessToken: Boolean(activeToken),
-      hasPhoneNumberId: Boolean(activePhoneId),
-      tokenFingerprint,
-      phoneNumberId: activePhoneId ? `${activePhoneId.slice(0, 4)}***${activePhoneId.slice(-4)}` : null,
-      totalEventsTracked: recentEvents.length,
-      events: recentEvents,
-      serverTimestamp: new Date().toISOString()    });
+    return new Response(
+      JSON.stringify({
+        status: "online",
+        service: "BunkBy WhatsApp Cloudflare Pages Function",
+        version: "2026-10-21_diagnostic_v20_global_commercial_seo_prompts",
+        metaConfigured: Boolean(activeToken && activePhoneId),
+        hasAccessToken: Boolean(activeToken),
+        hasPhoneNumberId: Boolean(activePhoneId),
+        tokenFingerprint,
+        phoneNumberId: activePhoneId ? `${activePhoneId.slice(0, 4)}***${activePhoneId.slice(-4)}` : null,
+        totalEventsTracked: recentEvents.length,
+        events: recentEvents,
+        serverTimestamp: new Date().toISOString(),
+      }),
+      {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+        },
+      }
+    );
   }
 
   // Default GET status response
@@ -187,231 +245,39 @@ interface OutboundDispatchResult {
   imageUrl?: string | null;
 }
 
-/**
- * Comprehensive Zimbabwe Geographic Hierarchy Mapping
- * Connects major cities (Harare, Bulawayo, Mutare, Gweru, etc.) to all their constituent suburbs.
- * Enables parent-city searches (e.g. "Harare") to immediately find listings in Greendale, Mt Pleasant, etc.,
- * and vice-versa.
- */
-const ZIMBABWE_CITY_SUBURBS_MAP: Record<string, string[]> = {
-  "Harare": [
-    "Greendale", "Avondale", "Mt Pleasant", "Mount Pleasant", "Borrowdale", "Belvedere",
-    "Avenues", "Eastlea", "Highlands", "Hatfield", "Marlborough", "Mabelreign", "Milton Park",
-    "Waterfalls", "Westgate", "Kambuzuma", "Mbare", "Warren Park", "Glen Norah", "Glen View",
-    "Budiriro", "Highfield", "Chisipite", "Gunhill", "Newlands", "Alex Park", "Alexandra Park",
-    "Braeside", "Cranborne", "Logan Park", "Prospect", "Sunningdale", "Southerton", "Workington",
-    "Graniteside", "Msasa", "Vainona", "Helensvale", "Borrowdale Brooke", "Glen Lorne", "Shawasha",
-    "Shawasha Hills", "Pomona", "Emerald Hill", "Strathaven", "Monavale", "Bluffhill", "Tynwald",
-    "Ashdown Park", "Mabvuku", "Tafara", "Epworth", "Ruwa", "Chitungwiza", "Norton", "Dzivarasekwa",
-    "Kuwadzana", "Arcadia", "Hillside Harare", "Queensdale", "St Martins", "Ardbennie", "Bluff Hill"
-  ],
-  "Bulawayo": [
-    "Khumalo", "Hillside", "Suburbs", "Burnside", "Morningside", "Bradfield", "Famona",
-    "Matsheumhlope", "Woodlands", "Montrose", "Newton West", "Southwold", "Barham Green",
-    "Kumalo", "North End", "Paddonhurst", "Sunninghill", "Tshabalala", "Nkulumane",
-    "Luveve", "Magwegwe", "Entumbane", "Lobengula", "Cowdray Park", "Pelandaba", "Mpopoma",
-    "Emganwini", "Nketa", "Sizinda", "Ilanda", "Parklands", "Kenilworth", "Greenhill", "Ascot"
-  ],
-  "Mutare": [
-    "Murambi", "Palmerstone", "Fairbridge Park", "Chikanga", "Dangamvura", "Hobhouse",
-    "Yeovil", "Florida", "Bordervale", "Tiger Kloof", "Morningside", "Darlington"
-  ],
-  "Gweru": [
-    "Gweru East", "Southdowns", "Harben Park", "Nashville", "Athlone", "Daylesford",
-    "Lundi Park", "Mkoba", "Mambo", "Southview", "Ridgemont", "Windsor Park"
-  ],
-  "Victoria Falls": [
-    "Chinotimba", "Mkhosana", "Low Density", "SDR", "Industrial", "Aerodrome", "Masue"
-  ],
-  "Masvingo": [
-    "Rhodene", "Target Kopje", "Rujeko", "Mucheke", "Eastvale", "Clovelly", "Kopje"
-  ],
-  "Chinhoyi": [
-    "Coldstream", "Orange Grove", "Ruvimbo", "Chikonohono", "Bruins", "White City"
-  ],
-  "Kadoma": [
-    "Rimuka", "Waverley", "Innsfree", "Mornington", "Westview"
-  ],
-  "Kwekwe": [
-    "Mbizo", "Amaveni", "Msasa Park", "Fitchlea", "Chicago", "Golden Acres"
-  ],
-  "Marondera": [
-    "Rujeko", "Dombotombo", "Cherutombo", "Yellow City", "Winston Park", "Nyameni"
-  ],
-  "Bindura": [
-    "Chipadze", "Aerodrome", "Brockley", "Shashi View", "Greenhill"
-  ]
-};
-
-/**
- * Builds intelligent SQL clauses matching:
- * 1. Direct text search across suburb, city, title, landmark
- * 2. City-to-suburb hierarchy: searching "Harare" automatically matches listings in Greendale, Avondale, etc.
- * 3. Suburb-to-city hierarchy: searching "Greendale" matches listings with city Harare
- */
-const NON_RESIDENTIAL_PROPERTY_TYPES = [
-  "Lodge / Guesthouse",
-  "Hotel",
-  "Lodge",
-  "Guesthouse",
-  "Guest House",
-  "Bed & Breakfast",
-  "Short-Stay Apartment",
-  "Commercial",
-  "Shop",
-  "Warehouse",
-  "Table",
-  "Office",
-  "Student Hostel",
-  "Boarding House",
-  "Single Student Room",
-  "Shared Student Room"
-];
-
-function buildCategoryAndLocationClauses(
-  category: string,
-  locationQuery: string,
-  tablePrefix: string = "",
-  propertyType: string = ""
-): { whereSql: string; params: any[] } {
-  const prefix = tablePrefix ? `${tablePrefix}.` : "";
-  const whereParts: string[] = [];
-  const params: any[] = [];
-
-  const catLower = (category || "").toLowerCase().trim();
-  if (catLower === "commercial") {
-    whereParts.push(`(${prefix}category = 'commercial' OR ${prefix}property_type IN ('Commercial', 'Shop', 'Warehouse', 'Table', 'Office'))`);
-  } else if (catLower === "hospitality" || catLower === "guesthouse/lodge" || catLower === "lodge") {
-    whereParts.push(`(${prefix}category = 'hospitality' OR ${prefix}property_type IN ('Lodge / Guesthouse', 'Hotel', 'Lodge', 'Guesthouse', 'Guest House', 'Bed & Breakfast', 'Short-Stay Apartment'))`);
-  } else if (catLower === "student") {
-    whereParts.push(`(${prefix}category = 'student' OR ${prefix}tenant_type = 'Student' OR ${prefix}property_type IN ('Student Hostel', 'Boarding House', 'Single Student Room', 'Shared Student Room'))`);
-  } else if (catLower === "residential") {
-    const excludedList = NON_RESIDENTIAL_PROPERTY_TYPES.map(t => `'${t}'`).join(", ");
-    whereParts.push(`(${prefix}category = 'residential' OR ((${prefix}category IS NULL OR trim(${prefix}category) = '') AND ${prefix}property_type NOT IN (${excludedList})))`);
-  }
-
-  const pType = (propertyType || "").trim();
-  if (pType && pType.toLowerCase() !== "all") {
-    const pLower = pType.toLowerCase();
-    if (pLower === "shop") {
-      whereParts.push(`(${prefix}property_type = 'Shop' OR ${prefix}property_type LIKE '%Shop%')`);
-    } else if (pLower === "warehouse") {
-      whereParts.push(`(${prefix}property_type = 'Warehouse' OR ${prefix}property_type LIKE '%Warehouse%')`);
-    } else if (pLower === "table") {
-      whereParts.push(`(${prefix}property_type = 'Table' OR ${prefix}property_type LIKE '%Table%' OR ${prefix}property_type LIKE '%Stall%')`);
-    } else if (pLower === "commercial" || pLower === "office") {
-      whereParts.push(`(${prefix}property_type = 'Commercial' OR ${prefix}property_type = 'Office' OR ${prefix}property_type LIKE '%Office%')`);
-    } else {
-      whereParts.push(`(${prefix}property_type = ? OR ${prefix}property_type LIKE ?)`);
-      params.push(pType, `%${pType}%`);
-    }
-  }
-
-  const q = (locationQuery || "").trim();
-  const qLower = q.toLowerCase();
-
-  if (
-    q &&
-    !["all", "any", "skip", "all locations", "zimbabwe", "across zimbabwe", "everywhere"].includes(qLower)
-  ) {
-    const locClauses: string[] = [];
-    if (qLower === "mount pleasant" || qLower === "mt pleasant") {
-      locClauses.push(
-        `(${prefix}suburb LIKE '%Mt Pleasant%' OR ${prefix}suburb LIKE '%Mount Pleasant%' OR ${prefix}city LIKE '%Mt Pleasant%' OR ${prefix}title LIKE '%Mt Pleasant%' OR ${prefix}title LIKE '%Mount Pleasant%' OR ${prefix}landmark LIKE '%Mt Pleasant%' OR ${prefix}landmark LIKE '%Mount Pleasant%')`
-      );
-    } else {
-      locClauses.push(
-        `(${prefix}suburb LIKE ? OR ${prefix}city LIKE ? OR ${prefix}title LIKE ? OR ${prefix}landmark LIKE ?)`
-      );
-      params.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
-    }
-
-    const tokens = q.split(/[,/+\s]+/).map(t => t.trim()).filter(t => t.length >= 2);
-    if (tokens.length >= 2 && qLower !== "mount pleasant" && qLower !== "mt pleasant") {
-      const tokenSubclauses: string[] = [];
-      for (const t of tokens) {
-        tokenSubclauses.push(`(${prefix}suburb LIKE ? OR ${prefix}city LIKE ? OR ${prefix}title LIKE ? OR ${prefix}landmark LIKE ?)`);
-        params.push(`%${t}%`, `%${t}%`, `%${t}%`, `%${t}%`);
-      }
-      locClauses.push(`(` + tokenSubclauses.join(" AND ") + `)`);
-    }
-
-    // City hierarchy
-    for (const [city, suburbs] of Object.entries(ZIMBABWE_CITY_SUBURBS_MAP)) {
-      if (city.toLowerCase() === qLower || tokens.some(t => t.toLowerCase() === city.toLowerCase())) {
-        const placeholders = suburbs.map(() => "?").join(", ");
-        locClauses.push(`(${prefix}suburb IN (${placeholders}))`);
-        params.push(...suburbs);
-        break;
-      }
-    }
-
-    // Suburb hierarchy
-    for (const [city, suburbs] of Object.entries(ZIMBABWE_CITY_SUBURBS_MAP)) {
-      const isKnown = suburbs.some(s => s.toLowerCase() === qLower || tokens.some(t => t.toLowerCase() === s.toLowerCase()));
-      if (isKnown) {
-        locClauses.push(`(${prefix}city LIKE ?)`);
-        params.push(`%${city}%`);
-        break;
-      }
-    }
-
-    whereParts.push(`(` + locClauses.join(" OR ") + `)`);
-  }
-
-  return {
-    whereSql: whereParts.length > 0 ? ` AND ` + whereParts.join(" AND ") : "",
-    params
-  };
+function buildCanonicalSearchKey(filters: UnifiedSearchFilters, displayQuery: string): string {
+  const catToken = filters.category && filters.category !== "all" ? String(filters.category).toLowerCase() : "all";
+  return JSON.stringify({
+    category: catToken,
+    propertyType: filters.propertyType || "",
+    city: filters.city || "",
+    suburb: filters.suburb || "",
+    minPrice: filters.minPrice ?? null,
+    maxPrice: filters.maxPrice ?? null,
+    priceCycle: filters.priceCycle || "",
+    amenities: filters.amenities || [],
+    keywords: filters.keywords || [],
+    query: (displayQuery || "").trim().toLowerCase(),
+  });
 }
 
-function extractNaturalSearchIntent(cleanQuery: string): {
-  category: string;
-  propertyType: string;
-  locationQuery: string;
-} {
-  const q = cleanQuery.trim();
-  const qLower = q.toLowerCase();
+async function queryD1HardenedSearch(
+  db: any,
+  filters: UnifiedSearchFilters,
+  options?: { allowCityFallbackOnEmptySuburb?: boolean }
+): Promise<HardenedSearchResult> {
+  const { results } = await db.prepare(`
+    SELECT listings.*, landlords.full_name as landlord_name, landlords.verification_status as landlordVerificationStatus
+    FROM listings
+    LEFT JOIN landlords ON listings.landlord_id = landlords.id
+    WHERE ${publicActiveListingSqlWhere("listings")}
+    ORDER BY listings.created_at DESC, listings.id DESC
+  `).all();
 
-  let category = "";
-  let propertyType = "";
-
-  // Detect commercial subtypes first
-  if (/\b(retail shops?|storefronts?|shops?)\b/i.test(qLower)) {
-    category = "commercial";
-    propertyType = "Shop";
-  } else if (/\b(warehouses?|storage)\b/i.test(qLower)) {
-    category = "commercial";
-    propertyType = "Warehouse";
-  } else if (/\b(market stalls?|flea markets?|stalls?|booths?|tables?)\b/i.test(qLower)) {
-    category = "commercial";
-    propertyType = "Table";
-  } else if (/\b(office spaces?|office suites?|offices?)\b/i.test(qLower)) {
-    category = "commercial";
-    propertyType = "Commercial";
-  } else if (/\b(commercials?|commercial propert(?:y|ies)|commercial spaces?)\b/i.test(qLower)) {
-    category = "commercial";
-  } else if (/\b(student accommodation|student hostels?|boarding houses?|students?|hostels?)\b/i.test(qLower)) {
-    category = "student";
-  } else if (/\b(guesthouses?|guest houses?|lodges?|hotels?|b&bs?|bed & breakfasts?|hospitality)\b/i.test(qLower)) {
-    category = "hospitality";
-  } else if (qLower === "residential" || qLower === "res" || qLower === "rooms") {
-    category = "residential";
-  }
-
-  // Strip detected category/type words and generic search fillers so remaining text is pure location
-  let locationQuery = q
-    .replace(/\b(retail shops?|storefronts?|shops?|warehouses?|storage|market stalls?|flea markets?|stalls?|booths?|tables?|office spaces?|office suites?|offices?|commercial propert(?:y|ies)|commercial spaces?|commercials?|student accommodation|student hostels?|boarding houses?|hostels?|students?|guesthouses?|guest houses?|lodges?|hotels?|b&bs?|hospitality|residential|rentals?|properties|property|places|listings|spaces?|accommodation|rooms?)\b/gi, " ")
-    .replace(/\b(all|available|across|zimbabwe|zim|anywhere|any|locations?|search|find|show|looking|for|in|at|near|around|with|me)\b/gi, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  return { category, propertyType, locationQuery };
-}
-
-function buildLocationSearchClauses(cleanQuery: string, tablePrefix: string = ""): { whereSql: string; params: any[] } {
-  const intent = extractNaturalSearchIntent(cleanQuery);
-  return buildCategoryAndLocationClauses(intent.category, intent.locationQuery, tablePrefix, intent.propertyType);
+  return executeHardenedListingSearch(results || [], filters, {
+    pageSize: SEARCH_PAGE_SIZE,
+    allowCityFallbackOnEmptySuburb: options?.allowCityFallbackOnEmptySuburb ?? true,
+  });
 }
 
 function encodePageButtonId(
@@ -765,10 +631,11 @@ function buildListingCardMessage(
   if (totalAvailablePhotos > 1) {
     footerText += `📸 *Gallery:* ${totalAvailablePhotos} photos available (reply *photos ${listing.id}* to view all here!)\n`;
   }
-  footerText += `🔗 *Full Gallery & Details:* ${listingUrl}`;
+  footerText += `🔗 *Full Gallery & Details:* ${listingUrl}\n`;
+  footerText += `🚩 *Report issue:* Reply *REPORT ${listing.id}*`;
 
   let text = `${headerText}${extraSection}${footerText}`;
-  // Preserve full contact & listing link cleanly inside Meta's 1024-char image caption limit
+  // Preserve full contact, listing link, and report hint cleanly inside Meta's 1024-char image caption limit
   if (photoUrl && text.length > 1020) {
     text = `${headerText}${footerText}`;
     if (text.length > 1020) {
@@ -1165,7 +1032,7 @@ async function sendMetaWhatsAppMessage(
 /**
  * Ensures chatbot_sessions and whatsapp_diagnostic_events tables exist in D1
  */
-async function ensureDiagnosticTable(db: any) {
+export async function ensureDiagnosticTable(db: any) {
   // 1. Ensure core session and diagnostic tables exist
   await db.prepare(`
     CREATE TABLE IF NOT EXISTS chatbot_sessions (
@@ -1207,6 +1074,12 @@ async function ensureDiagnosticTable(db: any) {
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
   `).run();
+
+  try {
+    await ensureLandlordAuthColumns(db);
+    await ensureWhatsAppContactsTable(createD1SharedAdapter(db));
+    await ensureWhatsAppOutboundDispatchesTable(createD1AnalyticsAdapter(db));
+  } catch (_) {}
 
   // Ensure scalable covering search indexes exist (safe, idempotent)
   const indexDdls = [
@@ -1270,17 +1143,6 @@ async function ensureDiagnosticTable(db: any) {
             )
         `).run();
       } catch (_) {}
-
-      // 4. Remove any audit test / dummy listings (e.g. audit test cottage or dummy listings)
-      try {
-        await db.prepare(`
-          DELETE FROM listings 
-          WHERE title LIKE '%test cottage%' 
-             OR title LIKE '%audit test%' 
-             OR title LIKE '%dummy%'
-             OR suburb LIKE '%dummy%'
-        `).run();
-      } catch (_) {}
     }
   } catch (err: any) {
     console.warn("[D1 Schema Self-Healing]:", err?.message || err);
@@ -1295,24 +1157,49 @@ function parseIncomingWebhook(body: any): ParsedMessage | null {
 
   // 1. Meta Cloud API Payload format
   if (body.entry && Array.isArray(body.entry)) {
-    const change = body.entry[0]?.changes?.[0]?.value;
-    if (!change) return null;
+    const collectedStatuses: MetaWebhookStatusEvent[] = [];
+    for (const entryItem of body.entry) {
+      if (!Array.isArray(entryItem?.changes)) continue;
+      for (const ch of entryItem.changes) {
+        const val = ch?.value;
+        if (val?.statuses && Array.isArray(val.statuses)) {
+          for (const statusObj of val.statuses) {
+            if (!statusObj) continue;
+            const statusErr = statusObj.errors?.[0];
+            const errDetail = statusErr
+              ? `Meta Code ${statusErr.code || "ERR"}: ${statusErr.title || statusErr.message || "Delivery failed"}`
+              : undefined;
+            collectedStatuses.push({
+              messageId: String(statusObj.id || "").trim(),
+              status: String(statusObj.status || "").trim(),
+              recipientId: statusObj.recipient_id ? String(statusObj.recipient_id).trim() : "",
+              timestamp: statusObj.timestamp ? String(statusObj.timestamp) : undefined,
+              errorDetail: errDetail,
+            });
+          }
+        }
+      }
+    }
 
-    // Check delivery/read status updates
-    if (change.statuses && Array.isArray(change.statuses) && change.statuses.length > 0) {
-      const statusObj = change.statuses[0];
-      const statusName = statusObj.status || "receipt";
-      const statusErr = statusObj.errors?.[0];
-      const errDetail = statusErr ? `(Meta Status Code ${statusErr.code}: ${statusErr.title || statusErr.message})` : "";
+    if (collectedStatuses.length > 0) {
+      const firstStatus = collectedStatuses[0];
+      const summaryText = collectedStatuses
+        .map((s) => `${s.status || "receipt"}${s.errorDetail ? ` (${s.errorDetail})` : ""}`)
+        .join("; ")
+        .slice(0, 120);
       return {
-        phone: statusObj.recipient_id || "",
-        text: `${statusName} ${errDetail}`.trim(),
-        messageId: statusObj.id || "",
+        phone: firstStatus.recipientId || "",
+        text: summaryText,
+        messageId: firstStatus.messageId || "",
         name: "",
         isStatusUpdate: true,
+        statuses: collectedStatuses,
         type: "status_receipt"
       };
     }
+
+    const change = body.entry[0]?.changes?.[0]?.value;
+    if (!change) return null;
 
     const contact = change.contacts?.[0];
     const message = change.messages?.[0];
@@ -1476,15 +1363,38 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     return jsonResponse({ status: "ignored_unparsed", structure: structureSummary }, 200);
   }
 
-  // Record status receipts (delivered/read/sent receipts from Meta)
+  // Reconcile delivery/read/failed status receipts from Meta & record impressions ONLY on 'delivered'
   if (incoming.isStatusUpdate) {
     if (env.DB) {
+      let mismatchDiagnostic: string | null = null;
+      try {
+        const statusSummary = await processMetaDeliveryStatusUpdates(
+          createD1AnalyticsAdapter(env.DB),
+          incoming.statuses || []
+        );
+        if (statusSummary.recipientMismatches.length > 0) {
+          const summaryMismatches = statusSummary.recipientMismatches
+            .slice(0, 5)
+            .map(
+              (m) =>
+                `${m.messageIdPrefix}...(${m.status}): expected ${m.expectedPhoneMasked}, got ${m.actualPhoneMasked}`
+            )
+            .join("; ");
+          mismatchDiagnostic = `Recipient mismatch ignored: ${summaryMismatches}`.slice(0, 240);
+          console.warn(`[WhatsApp Status Recipient Mismatch] ${mismatchDiagnostic}`);
+        }
+      } catch (_) {}
       try {
         await env.DB.prepare(`
           INSERT INTO whatsapp_diagnostic_events (
             timestamp, message_id, sender, sender_name, incoming_preview, action_taken, outbound_count, status, error
-          ) VALUES (CURRENT_TIMESTAMP, ?, 'status_receipt', 'Meta Status Update', ?, 'STATUS_RECEIPT_ACK', 0, 'status_acknowledged', NULL)
-        `).bind(incoming.messageId || null, incoming.text ? `Status: ${incoming.text}` : "status update receipt").run();
+          ) VALUES (CURRENT_TIMESTAMP, NULL, 'status_receipt', 'Meta Status Update', ?, ?, 0, ?, ?)
+        `).bind(
+          incoming.text ? `Status: ${incoming.text}` : "status update receipt",
+          mismatchDiagnostic ? "STATUS_RECIPIENT_MISMATCH" : "STATUS_RECEIPT_ACK",
+          mismatchDiagnostic ? "recipient_mismatch" : "status_acknowledged",
+          mismatchDiagnostic
+        ).run();
       } catch (_) {}
     }
     return jsonResponse({ status: "status_acknowledged" }, 200);
@@ -1503,6 +1413,28 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     }, 500);
   }
 
+  const dbAdapter = createD1SharedAdapter(env.DB);
+  const analyticsDb = createD1AnalyticsAdapter(env.DB);
+  const { primarySecret: sealingSecret, fallbackSecrets: fallbackSealingSecrets } =
+    resolveSessionSealingConfig({
+      sessionSealingSecret: env.SESSION_SEALING_SECRET,
+      previousSealingSecrets: env.SESSION_SEALING_PREVIOUS_SECRETS,
+      reportHashSecret: env.REPORT_HASH_SECRET,
+      whatsappAppSecret: env.WHATSAPP_APP_SECRET,
+      metaAppSecret: env.META_APP_SECRET,
+      legacyWhatsappAccessToken: env.WHATSAPP_ACCESS_TOKEN,
+      isProduction: true,
+    });
+  let sessionDiagnosticNote: string | null = null;
+  const handleSessionDiagnostic = (diag: WhatsAppSessionDiagnostic) => {
+    if (diag.status === "unseal_failed_key_unavailable") {
+      sessionDiagnosticNote = `Auth session unavailable (${diag.phoneMasked}): ${diag.message}`.slice(0, 240);
+      console.warn(`[WhatsApp Auth Diagnostic] ${sessionDiagnosticNote}`);
+    } else if (diag.status === "resealed_from_fallback") {
+      console.log(`[WhatsApp Auth] Session re-sealed onto active key for ${diag.phoneMasked}`);
+    }
+  };
+
   // Deduplication check: Prevent duplicate processing if Meta retries webhook (exclude Meta dashboard test button sample IDs)
   const isMetaTestSample = messageId.includes("3QT1E7A866106ECA98897") || messageId.startsWith("wamid.HBgLMTYzMTU1NTExODEV");
   if (messageId && messageId !== "simulated_id" && !isMetaTestSample) {
@@ -1516,8 +1448,19 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     } catch (_) {}
   }
 
+  // Automatic WhatsApp Contact Capture (private CRM table; never creates landlord accounts)
+  try {
+    await upsertWhatsAppContact(dbAdapter, {
+      rawPhone: phone,
+      profileName: name,
+      interactionType: buttonPayload || incoming.type || "text",
+    });
+  } catch (_) {}
+
   let replyText = "";
   let actionTaken = "";
+  let diagnosticSessionStep: string | null = null;
+  let diagnosticIsReportInput = false;
   let buttonsToSend: Array<{ id: string; title: string }> | undefined;
   let listToSend: WhatsAppListConfig | undefined;
   const outboundQueue: Array<{
@@ -1525,7 +1468,8 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     buttons?: Array<{ id: string; title: string }>;
     list?: WhatsAppListConfig;
     imageUrl?: string | null;
-    itemType?: "intro" | "listing_card" | "action_footer" | "preview" | "system";
+    rawPhoto?: string | null;
+    itemType?: "intro" | "listing_card" | "card" | "action_footer" | "preview" | "system";
     listingId?: number | string;
   }> = [];
 
@@ -1761,11 +1705,240 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     ]
   });
 
+  const runAnalyticsCommand = async (
+    analyticsCmd: NonNullable<ReturnType<typeof parseWhatsAppAnalyticsCommand>>,
+    requesterId: number,
+    isAdmin: boolean
+  ) => {
+    if (analyticsCmd.kind === "PROPERTY_HELP") {
+      replyText =
+        `📊 *BunkBy Property Analytics*\n\n` +
+        `To view analytics for a specific listing, reply:\n` +
+        `• *PROPERTY STATS [ID]* (e.g. *PROPERTY STATS 12*)\n\n` +
+        `Or check your overall performance:\n` +
+        `• *MY STATS*\n` +
+        `• *TODAY STATS*\n` +
+        `• *WEEKLY REPORT*\n` +
+        `• *MONTHLY REPORT*`;
+      buttonsToSend = [
+        { id: "CMD_MY_STATS", title: "📊 My Stats" },
+        { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
+      ];
+      actionTaken = "ANALYTICS_HELP";
+      return;
+    }
+
+    if (analyticsCmd.kind === "PROPERTY") {
+      const result = await getLandlordAnalytics(analyticsDb, {
+        requesterId,
+        isAdmin,
+        filterListingId: analyticsCmd.listingId,
+      });
+
+      if (result.notFound) {
+        replyText = `⚠️ Property #${analyticsCmd.listingId} was not found.\n\nReply *MY LISTINGS* to view your properties and their IDs.`;
+        buttonsToSend = [
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+          { id: "CMD_MY_STATS", title: "📊 My Stats" }
+        ];
+        actionTaken = "ANALYTICS_NOT_FOUND";
+      } else if (result.forbidden || result.properties.length === 0) {
+        replyText =
+          `⛔ *Access Denied*\n\n` +
+          `You can only view analytics for properties owned by your BunkBy landlord account.\n\n` +
+          `Reply *MY STATS* or *MY LISTINGS* to check your own properties.`;
+        buttonsToSend = [
+          { id: "CMD_MY_STATS", title: "📊 My Stats" },
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
+        ];
+        actionTaken = "ANALYTICS_FORBIDDEN";
+      } else {
+        replyText = formatWhatsAppPropertyReport(result.properties[0], "ALL");
+        buttonsToSend = [
+          { id: "CMD_MY_STATS", title: "📊 Portfolio Stats" },
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
+        ];
+        actionTaken = "ANALYTICS_PROPERTY_REPORT";
+      }
+      return;
+    }
+
+    const focus =
+      analyticsCmd.kind === "TODAY"
+        ? "TODAY"
+        : analyticsCmd.kind === "WEEKLY"
+        ? "WEEKLY"
+        : analyticsCmd.kind === "MONTHLY"
+        ? "MONTHLY"
+        : "ALL";
+    const result = await getLandlordAnalytics(analyticsDb, {
+      requesterId,
+      isAdmin,
+    });
+    replyText = formatWhatsAppPortfolioReport(result, focus);
+    buttonsToSend = [
+      { id: "CMD_TODAY_STATS", title: "📅 Today Stats" },
+      { id: "CMD_WEEKLY_REPORT", title: "📈 Weekly Report" },
+      { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
+    ];
+    actionTaken = `ANALYTICS_${focus}_REPORT`;
+  };
+
+  const startListingFlowForLandlord = async (landlordId: number, landlordName: string) => {
+    const initialData = JSON.stringify({
+      phone_number: phone,
+      landlord_id: landlordId,
+      landlord_name: landlordName || name || "WhatsApp Host",
+      contact_phone: phone,
+      photos: []
+    });
+
+    await env.DB.prepare(`
+      INSERT INTO chatbot_sessions (phone_number, current_step, collected_data, updated_at)
+      VALUES (?, 'AWAITING_CATEGORY', ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(phone_number) DO UPDATE SET
+        current_step = 'AWAITING_CATEGORY',
+        collected_data = ?,
+        updated_at = CURRENT_TIMESTAMP
+    `).bind(phone, initialData, initialData).run();
+
+    replyText = `🏡 *Welcome to BunkBy Property Listing!*\nLet's get your property posted on Zimbabwe's direct marketplace.\n\n*Step 1/11: Choose Property Category*\nTap *Choose Category* below to select from:\n• 🏠 Residential Rentals\n• 🏨 Hospitality & Stays\n• 🏢 Commercial Properties\n• 🎓 Student Accommodation`;
+    listToSend = buildListingCategoryList();
+    actionTaken = "LISTING_STEP_CATEGORY";
+  };
+
+  const runMyListingsCommand = async (
+    landlordId: number,
+    cmdText: string,
+    cmdPayload?: string
+  ) => {
+    const cmdLower = cmdText.toLowerCase().trim();
+    const candidates = Array.from(
+      new Set([landlordId, ...getLandlordPhoneIdCandidates(phone)])
+    );
+    const idPlaceholders = candidates.map(() => "?").join(", ");
+    const last9 = phone.replace(/\D/g, "").slice(-9);
+
+    const confirmMatch = cmdPayload?.match(/^DEL_CONFIRM_(\d+)$/);
+    const promptMatch = cmdPayload?.match(/^DEL_PROMPT_(\d+)$/);
+    const textIdMatch = cmdLower.match(/^(?:delete|del|remove)\s+(\d+)$/);
+
+    if (confirmMatch) {
+      const delId = confirmMatch[1];
+      await env.DB.prepare(`
+        UPDATE listings
+        SET verification_status = 'Delisted'
+        WHERE id = ?
+          AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')
+          AND (
+            landlord_id IN (${idPlaceholders}) OR
+            (landlord_id IS NULL AND (contact_phone = ? OR contact_phone LIKE ? OR contact_phone LIKE ?))
+          )
+      `).bind(delId, ...candidates, phone, `%${last9}%`, `%${phone}%`).run();
+
+      replyText = `🗑️ *Listing #${delId} has been successfully deleted!*\n\nIt has been removed from BunkBy searches and the website.`;
+      buttonsToSend = [
+        { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+        { id: "CMD_LIST", title: "🏡 Create a Listing" },
+        { id: "CMD_SEARCH", title: "🔍 Search Stays" }
+      ];
+      actionTaken = "LISTING_DELETED";
+      return;
+    }
+
+    if (promptMatch || textIdMatch) {
+      const targetId = promptMatch ? promptMatch[1] : textIdMatch![1];
+      const targetListing = await env.DB.prepare(`
+        SELECT id, title, suburb FROM listings
+        WHERE id = ? AND verification_status != 'Delisted'
+          AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')
+          AND (
+            landlord_id IN (${idPlaceholders}) OR
+            (landlord_id IS NULL AND (contact_phone = ? OR contact_phone LIKE ? OR contact_phone LIKE ?))
+          )
+      `).bind(targetId, ...candidates, phone, `%${last9}%`, `%${phone}%`).first();
+
+      if (!targetListing) {
+        replyText = `⚠️ Listing #${targetId} was not found under your landlord account.\n\nReply *my listings* to view your active properties.`;
+        actionTaken = "DELETE_NOT_FOUND";
+      } else {
+        replyText = `⚠️ *Confirm Deletion of Listing #${targetListing.id}*\n\n"${targetListing.title}" in ${targetListing.suburb}\n\nAre you sure you want to delete this listing? It will be removed immediately.`;
+        buttonsToSend = [
+          { id: `DEL_CONFIRM_${targetListing.id}`, title: "🗑️ Yes, Delete" },
+          { id: "CMD_MY_LISTINGS", title: "❌ Cancel / Keep" }
+        ];
+        actionTaken = "DELETE_CONFIRMATION_PROMPT";
+      }
+      return;
+    }
+
+    const myProperties = await env.DB.prepare(`
+      SELECT id, title, suburb, price, rent_cycle, property_type
+      FROM listings
+      WHERE verification_status != 'Delisted'
+        AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')
+        AND (
+          landlord_id IN (${idPlaceholders}) OR
+          (landlord_id IS NULL AND (contact_phone = ? OR contact_phone LIKE ?))
+        )
+      ORDER BY id DESC LIMIT 10
+    `).bind(...candidates, phone, `%${last9}%`).all();
+
+    const items = myProperties?.results || [];
+    const itemIds = (items as any[])
+      .map((i) => Number(i.id))
+      .filter((id) => Number.isInteger(id) && id > 0);
+    const viewCounts = itemIds.length > 0
+      ? await getPublicListingViewCounts(analyticsDb, itemIds)
+      : {};
+
+    if (items.length === 0) {
+      replyText = `📋 *You currently have no active listings on BunkBy.*\n\nWould you like to list a property?`;
+      buttonsToSend = [
+        { id: "CMD_LIST", title: "🏡 Create a Listing" },
+        { id: "CMD_SEARCH", title: "🔍 Search Stays" }
+      ];
+      actionTaken = "NO_MY_LISTINGS";
+    } else if (items.length === 1) {
+      const single = items[0] as any;
+      const views = viewCounts[String(single.id)] || 0;
+      replyText = `📋 *Your Active BunkBy Listing:*\n\n` +
+        `• *#${single.id}:* ${single.title}\n` +
+        `• *Location:* ${single.suburb}\n` +
+        `• *Rate:* $${single.price}/${single.rent_cycle || "month"}\n` +
+        `• *Views:* ${views}\n\n` +
+        `Reply *PROPERTY STATS ${single.id}* for full analytics, or *delete ${single.id}* to remove:`;
+      buttonsToSend = [
+        { id: `CMD_PROPERTY_STATS_${single.id}`, title: "📊 Property Stats" },
+        { id: `DEL_PROMPT_${single.id}`, title: `🗑️ Delete #${single.id}` },
+        { id: "CMD_LIST", title: "🏡 Add Another" }
+      ];
+      actionTaken = "MY_LISTINGS_SINGLE";
+    } else {
+      let listSummary = `📋 *Your Active BunkBy Listings (${items.length}):*\n\n`;
+      for (const item of items as any[]) {
+        const views = viewCounts[String(item.id)] || 0;
+        listSummary += `• *#${item.id}*: ${item.title} (${item.suburb}) - $${item.price} · ${views} views\n  _Reply *PROPERTY STATS ${item.id}* or *delete ${item.id}*_\n\n`;
+      }
+      listSummary += `Reply *MY STATS* for your portfolio analytics, or tap below:`;
+      replyText = listSummary;
+
+      const firstItem = items[0] as any;
+      buttonsToSend = [
+        { id: "CMD_MY_STATS", title: "📊 My Stats" },
+        { id: `DEL_PROMPT_${firstItem.id}`, title: `🗑️ Delete #${firstItem.id}` },
+        { id: "CMD_LIST", title: "🏡 Add Listing" }
+      ];
+      actionTaken = "MY_LISTINGS_MULTIPLE";
+    }
+  };
+
   try {
     // Check for active session
     const session = await env.DB.prepare(
       "SELECT phone_number, current_step, collected_data FROM chatbot_sessions WHERE phone_number = ?"
     ).bind(phone).first();
+    diagnosticSessionStep = session?.current_step ? String(session.current_step) : null;
 
     // -------------------------------------------------------------
     // PRIORITY 0: LANDLORD SECURITY PIN RESET VIA WHATSAPP
@@ -1785,6 +1958,13 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       buttonPayload === "CMD_RESET_PIN" ||
       pinResetPhrases.includes(lowerText) ||
       /\b(reset|forgot)\s+(my\s+)?(landlord\s+|account\s+|security\s+)*pin\b/i.test(lowerText);
+
+    // -------------------------------------------------------------
+    // PRIORITY 0.5: EXPLICIT LANDLORD LOGOUT COMMAND
+    // -------------------------------------------------------------
+    const isLogoutCommand =
+      buttonPayload === "CMD_LOGOUT" ||
+      ["logout", "log out", "sign out", "signout"].includes(lowerText.replace(/\s+/g, " ").trim());
 
     // -------------------------------------------------------------
     // PRIORITY 1: UNIVERSAL CANCEL / RESET / EXIT
@@ -1830,6 +2010,36 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
           `If you registered using a different phone number, please send *RESET PIN* from that WhatsApp number, or create a new landlord account on the BunkBy website.`;
         actionTaken = "PIN_RESET_ACCOUNT_NOT_FOUND";
       }
+    } else if (isLogoutCommand) {
+      const activeWaSession = await getActiveWhatsAppLandlordSession(dbAdapter, {
+        rawPhone: phone,
+        sealingSecret,
+        fallbackSealingSecrets,
+        touch: false,
+        onDiagnostic: handleSessionDiagnostic,
+      });
+      const matchedLandlord = activeWaSession
+        ? null
+        : await findLandlordByPhone(env.DB, phone);
+      const targetId = activeWaSession?.id || (matchedLandlord?.id ? Number(matchedLandlord.id) : null);
+
+      if (targetId) {
+        await revokeAllLandlordSessions(dbAdapter, targetId, {
+          sessionType: "whatsapp",
+          whatsappPhone: phone,
+        });
+      }
+      if (session) {
+        await env.DB.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").bind(phone).run();
+      }
+      replyText =
+        `🔓 *You have been logged out of your BunkBy landlord session on WhatsApp.*\n\n` +
+        `You can continue searching stays anytime. Send *LIST*, *MY LISTINGS*, or *MY STATS* whenever you want to sign back in with your PIN.`;
+      buttonsToSend = [
+        { id: "CMD_SEARCH", title: "🔍 Search Stays" },
+        { id: "CMD_LIST", title: "🏡 Post Property" }
+      ];
+      actionTaken = "LANDLORD_LOGOUT";
     } else if (
       cancelTextCommands.includes(lowerText) ||
       cancelPayloadIds.includes(buttonPayload || "")
@@ -1838,7 +2048,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
         await env.DB.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").bind(phone).run();
       }
       await env.DB.prepare("DELETE FROM whatsapp_search_state WHERE phone_number = ?").bind(phone).run();
-      replyText = "🚫 *Your current session has been cancelled.* No listing was published.\n\nWhat would you like to do next?";
+      replyText = "🚫 *Your current session has been cancelled.* No changes were submitted.\n\nWhat would you like to do next?";
       buttonsToSend = [
         { id: "CMD_SEARCH", title: "🔍 Search Stays" },
         { id: "CMD_LIST", title: "🏡 Post Property" },
@@ -1876,7 +2086,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
         `🔍 *Find Accommodation:* Tap *Search Stays* or send a location (e.g. _"cottage in Avondale under $250"_)\n` +
         `🏡 *List a Property:* Tap *Post Property* or send *LIST*\n` +
         `📋 *Account & Analytics:* Tap *My Listings* or send *MY STATS*\n` +
-        `🔐 *Account Recovery:* Send *RESET PIN*\n` +
+        `🔐 *Account Recovery:* Send *RESET PIN* | *LOGOUT* to sign out\n` +
         `❓ *Help:* Send *HELP* or *CANCEL* anytime` +
         activeSessionNotice;
       actionTaken = "WELCOME_MENU";
@@ -1888,10 +2098,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     }
 
     // -------------------------------------------------------------
-    // PRIORITY 2: ACTIVE LISTING SESSION STATE MACHINE
-    // If user is currently creating a listing, the session MUST handle their input!
-    // Words like "room", "cottage", "house", or titles like "Big Nice Single Room"
-    // must NEVER be hijacked by accommodation search while in an active session.
+    // PRIORITY 2: ACTIVE SESSION STATE MACHINE
     // -------------------------------------------------------------
     else if (session) {
       const currentStep = session.current_step;
@@ -1905,12 +2112,271 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       const isHospitality = collectedData.category === "hospitality";
 
       // ---------------------------------------------------------
-      // STEP 1: CATEGORY SELECTION
+      // REPORT FLOW STEP: AWAITING REPORT DETAILS
       // ---------------------------------------------------------
+      if (currentStep === "AWAITING_REPORT_DETAILS") {
+        diagnosticIsReportInput = true;
+        const dispatchedIds = await getConfirmedDispatchedListings(dbAdapter, phone);
+        const reportResult = await submitWhatsAppListingReport(dbAdapter, {
+          listingId: Number(collectedData.reportListingId || 0),
+          reporterPhone: phone,
+          reporterName: name,
+          reasonText: text,
+          hashSecret: env.REPORT_HASH_SECRET || appSecret,
+          dispatchedListingIds: dispatchedIds,
+        });
+
+        if (reportResult.ok) {
+          await env.DB.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").bind(phone).run();
+          replyText = reportResult.userMessage;
+          buttonsToSend = [
+            { id: "CMD_SEARCH", title: "🔍 Search Stays" },
+            { id: "CMD_MAIN_MENU", title: "🏠 Main Menu" }
+          ];
+          actionTaken = "WHATSAPP_REPORT_SUBMITTED";
+        } else if (reportResult.code === "REASON_TOO_SHORT") {
+          replyText = reportResult.userMessage;
+          buttonsToSend = [{ id: "BTN_CANCEL", title: "❌ Cancel" }];
+          actionTaken = "REPORT_REASON_TOO_SHORT";
+        } else {
+          await env.DB.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").bind(phone).run();
+          replyText = reportResult.userMessage;
+          buttonsToSend = [
+            { id: "CMD_SEARCH", title: "🔍 Search Stays" },
+            { id: "CMD_MAIN_MENU", title: "🏠 Main Menu" }
+          ];
+          actionTaken = `REPORT_${reportResult.code || "FAILED"}`;
+        }
+      }
+      // ---------------------------------------------------------
+      // LANDLORD AUTH FLOW: VERIFY PIN ONCE TO ESTABLISH 30D SESSION
+      // ---------------------------------------------------------
+      else if (currentStep === "AWAITING_LANDLORD_PIN_AUTH") {
+        const cleanCandidate = text.trim();
+        const landlordRow: any = await env.DB.prepare("SELECT * FROM landlords WHERE id = ?")
+          .bind(collectedData.landlordId)
+          .first();
+
+        if (!landlordRow || !landlordRow.account_pin) {
+          await env.DB.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").bind(phone).run();
+          replyText = `⚠️ Your landlord account could not be verified automatically. Please try *LIST* or *RESET PIN*.`;
+          actionTaken = "LANDLORD_AUTH_ACCOUNT_MISSING";
+        } else {
+          const validPin = await verifyPinWebCrypto(cleanCandidate, String(landlordRow.account_pin));
+          if (!validPin) {
+            const nextAttempts = Number(collectedData.pinAttempts || 0) + 1;
+            if (nextAttempts >= 5) {
+              await env.DB.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").bind(phone).run();
+              replyText =
+                `🔒 *Too many incorrect PIN attempts.*\n\n` +
+                `Please tap *Forgot PIN* or send *RESET PIN* to verify via one-time code, or tap *Search Stays*.`;
+              buttonsToSend = [
+                { id: "CMD_RESET_PIN", title: "🔑 Forgot PIN" },
+                { id: "CMD_SEARCH", title: "🔍 Search Stays" }
+              ];
+              actionTaken = "LANDLORD_PIN_LOCKED";
+            } else {
+              collectedData.pinAttempts = nextAttempts;
+              await env.DB.prepare(
+                "UPDATE chatbot_sessions SET collected_data = ?, updated_at = CURRENT_TIMESTAMP WHERE phone_number = ?"
+              ).bind(JSON.stringify(collectedData), phone).run();
+              replyText =
+                `🔒 *Incorrect Security PIN.* (${5 - nextAttempts} attempt${5 - nextAttempts === 1 ? "" : "s"} left)\n\n` +
+                `Please enter your 4 to 8 digit Security PIN, tap *Forgot PIN*, or tap *Cancel*:`;
+              buttonsToSend = [
+                { id: "CMD_RESET_PIN", title: "🔑 Forgot PIN" },
+                { id: "BTN_CANCEL", title: "❌ Cancel" }
+              ];
+              actionTaken = "LANDLORD_PIN_RETRY";
+            }
+          } else {
+            if (needsPinHashUpgrade(String(landlordRow.account_pin))) {
+              const upgradedHash = await hashPinPbkdf2(cleanCandidate);
+              await env.DB.prepare("UPDATE landlords SET account_pin = ?, auth_token = NULL WHERE id = ?")
+                .bind(upgradedHash, landlordRow.id)
+                .run();
+            }
+
+            const { session: established } = await establishWhatsAppLandlordSession(dbAdapter, {
+              landlordId: Number(landlordRow.id),
+              rawPhone: phone,
+              sealingSecret,
+            });
+            await env.DB.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").bind(phone).run();
+
+            const intendedAction = String(collectedData.intendedAction || "LIST");
+            if (intendedAction === "ANALYTICS") {
+              const analyticsCmd = parseWhatsAppAnalyticsCommand(
+                String(collectedData.intendedText || "my stats"),
+                collectedData.intendedPayload || undefined
+              ) || { kind: "PORTFOLIO_ALL" as const };
+              await runAnalyticsCommand(analyticsCmd, established.id, established.isAdmin);
+            } else if (intendedAction === "MY_LISTINGS") {
+              await runMyListingsCommand(
+                established.id,
+                String(collectedData.intendedText || "my listings"),
+                collectedData.intendedPayload || undefined
+              );
+            } else {
+              await startListingFlowForLandlord(established.id, established.name);
+            }
+          }
+        }
+      }
+      // ---------------------------------------------------------
+      // UNPINNED LEGACY ACCOUNT: REQUIRE VERIFIED OTP BEFORE SETTING PIN
+      // ---------------------------------------------------------
+      else if (currentStep === "AWAITING_UNPINNED_OTP") {
+        const check = await verifyAndConsumeLandlordPinResetCode(
+          env.DB,
+          Number(collectedData.landlordId || 0),
+          text
+        );
+        if (!check.ok) {
+          replyText =
+            `🔐 *Verification Failed*\n\n${check.error}\n\n` +
+            `Please enter the 6-digit verification code above, or tap *Cancel*:`;
+          buttonsToSend = [{ id: "BTN_CANCEL", title: "❌ Cancel" }];
+          actionTaken = `UNPINNED_OTP_${check.code || "INVALID"}`;
+        } else {
+          const nextData = {
+            unpinnedLandlordId: Number(collectedData.landlordId),
+            regName: collectedData.landlordName || name || "Landlord",
+            intendedAction: collectedData.intendedAction || "LIST",
+            intendedText: collectedData.intendedText || "",
+            intendedPayload: collectedData.intendedPayload || "",
+          };
+          await env.DB.prepare(`
+            UPDATE chatbot_sessions
+            SET current_step = 'AWAITING_REG_PIN', collected_data = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE phone_number = ?
+          `).bind(JSON.stringify(nextData), phone).run();
+
+          replyText =
+            `✅ *Ownership Verified!*\n\n` +
+            `Now choose a *4 to 8 digit Security PIN* (numbers only) to protect your landlord account:`;
+          buttonsToSend = [{ id: "BTN_CANCEL", title: "❌ Cancel" }];
+          actionTaken = "UNPINNED_OTP_VERIFIED_PROMPT_PIN";
+        }
+      }
+      // ---------------------------------------------------------
+      // NEW LANDLORD REGISTRATION STEP 1: FULL NAME
+      // ---------------------------------------------------------
+      else if (currentStep === "AWAITING_REG_FULLNAME") {
+        const cleanFullName = text.replace(/\s+/g, " ").trim();
+        if (cleanFullName.length < 2 || cleanFullName.length > 100 || /^\d+$/.test(cleanFullName)) {
+          replyText = `⚠️ Please enter a valid *Full Name* (e.g. *Tendai Moyo*):`;
+          buttonsToSend = [{ id: "BTN_CANCEL", title: "❌ Cancel" }];
+          actionTaken = "REG_FULLNAME_RETRY";
+        } else {
+          collectedData.regName = cleanFullName;
+          await env.DB.prepare(`
+            UPDATE chatbot_sessions
+            SET current_step = 'AWAITING_REG_PIN', collected_data = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE phone_number = ?
+          `).bind(JSON.stringify(collectedData), phone).run();
+
+          replyText =
+            `✅ Name saved: *${cleanFullName}*\n\n` +
+            `*Step 2 of 3:* Choose a *4 to 8 digit Security PIN* (numbers only, e.g. 4829) to protect your landlord account:`;
+          buttonsToSend = [{ id: "BTN_CANCEL", title: "❌ Cancel" }];
+          actionTaken = "REG_PROMPT_PIN";
+        }
+      }
+      // ---------------------------------------------------------
+      // REGISTRATION / UNPINNED CLAIM STEP 2: ENTER PIN (Stored as hash ONLY)
+      // ---------------------------------------------------------
+      else if (currentStep === "AWAITING_REG_PIN") {
+        const cleanPin = text.trim();
+        if (!/^\d{4,8}$/.test(cleanPin)) {
+          replyText = `⚠️ Security PIN must be *4 to 8 digits* (numbers only). Please enter your chosen PIN:`;
+          buttonsToSend = [{ id: "BTN_CANCEL", title: "❌ Cancel" }];
+          actionTaken = "REG_PIN_RETRY";
+        } else {
+          collectedData.pendingPinHash = await hashPinPbkdf2(cleanPin);
+          await env.DB.prepare(`
+            UPDATE chatbot_sessions
+            SET current_step = 'AWAITING_REG_PIN_CONFIRM', collected_data = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE phone_number = ?
+          `).bind(JSON.stringify(collectedData), phone).run();
+
+          replyText = `*Step 3 of 3:* Please re-enter the same *4 to 8 digit Security PIN* to confirm:`;
+          buttonsToSend = [{ id: "BTN_CANCEL", title: "❌ Cancel" }];
+          actionTaken = "REG_PROMPT_PIN_CONFIRM";
+        }
+      }
+      // ---------------------------------------------------------
+      // REGISTRATION / UNPINNED CLAIM STEP 3: CONFIRM PIN & START SESSION
+      // ---------------------------------------------------------
+      else if (currentStep === "AWAITING_REG_PIN_CONFIRM") {
+        const cleanConfirm = text.trim();
+        const matches = await verifyPinWebCrypto(cleanConfirm, collectedData.pendingPinHash);
+        if (!/^\d{4,8}$/.test(cleanConfirm) || !matches) {
+          delete collectedData.pendingPinHash;
+          await env.DB.prepare(`
+            UPDATE chatbot_sessions
+            SET current_step = 'AWAITING_REG_PIN', collected_data = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE phone_number = ?
+          `).bind(JSON.stringify(collectedData), phone).run();
+
+          replyText = `⚠️ Those PINs did not match.\n\nPlease enter your new *4 to 8 digit Security PIN* again:`;
+          buttonsToSend = [{ id: "BTN_CANCEL", title: "❌ Cancel" }];
+          actionTaken = "REG_PIN_MISMATCH";
+        } else {
+          const pinHash = String(collectedData.pendingPinHash);
+          let targetLandlordId = Number(collectedData.unpinnedLandlordId || 0);
+          let targetLandlordName = String(collectedData.regName || name || "Landlord");
+
+          if (targetLandlordId > 0) {
+            await env.DB.prepare(
+              "UPDATE landlords SET account_pin = ?, auth_token = NULL WHERE id = ?"
+            ).bind(pinHash, targetLandlordId).run();
+            await revokeAllLandlordSessions(dbAdapter, targetLandlordId);
+          } else {
+            const existing = await findLandlordByPhone(env.DB, phone);
+            if (existing) {
+              targetLandlordId = Number(existing.id);
+              targetLandlordName = String(existing.full_name || targetLandlordName);
+            } else {
+              const canonical = normalizeCanonicalWhatsAppPhone(phone);
+              targetLandlordId = Number(canonical || phoneId);
+              await env.DB.prepare(
+                "INSERT INTO landlords (id, full_name, account_pin, auth_token, verification_status) VALUES (?, ?, ?, NULL, 'pending')"
+              ).bind(targetLandlordId, targetLandlordName, pinHash).run();
+            }
+          }
+
+          await establishWhatsAppLandlordSession(dbAdapter, {
+            landlordId: targetLandlordId,
+            rawPhone: phone,
+            sealingSecret,
+          });
+          await env.DB.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").bind(phone).run();
+
+          const intendedAction = String(collectedData.intendedAction || "LIST");
+          if (intendedAction === "ANALYTICS") {
+            const analyticsCmd = parseWhatsAppAnalyticsCommand(
+              String(collectedData.intendedText || "my stats"),
+              collectedData.intendedPayload || undefined
+            ) || { kind: "PORTFOLIO_ALL" as const };
+            await runAnalyticsCommand(analyticsCmd, targetLandlordId, false);
+          } else if (intendedAction === "MY_LISTINGS") {
+            await runMyListingsCommand(
+              targetLandlordId,
+              String(collectedData.intendedText || "my listings"),
+              collectedData.intendedPayload || undefined
+            );
+          } else {
+            await startListingFlowForLandlord(targetLandlordId, targetLandlordName);
+            replyText = `✅ *Landlord Account Ready & Signed In!*\n\n` + replyText;
+          }
+        }
+      }
+
       // ---------------------------------------------------------
       // SEARCH SESSION STEP 1: USER CHOSE CATEGORY
       // ---------------------------------------------------------
-      if (currentStep === "AWAITING_SEARCH_CATEGORY") {
+      else if (currentStep === "AWAITING_SEARCH_CATEGORY") {
         let chosenCategory = "";
         let categoryLabel = "";
 
@@ -2033,36 +2499,30 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
         await env.DB.prepare("DELETE FROM chatbot_sessions WHERE phone_number = ?").bind(phone).run();
 
         const isAllLocations = buttonPayload === "SEARCH_LOC_ALL" || lowerText === "all" || lowerText === "any";
-        const cleanQuery = isAllLocations ? "" : text.replace(/^(search|find|show|looking for|i want a|need a)\s*/i, "").trim();
+        const cleanQuery = isAllLocations
+          ? ""
+          : text.replace(/^(?:search|find|show|looking\s+for|i\s+want\s+a|i\s+need\s+a|need\s+a)\s+/i, "").trim();
 
-        const locationFilter = buildCategoryAndLocationClauses(searchCategory, cleanQuery, "listings", searchPropertyType);
-        const countFilter = buildCategoryAndLocationClauses(searchCategory, cleanQuery, "", searchPropertyType);
+        const filters: UnifiedSearchFilters = cleanQuery
+          ? parseNaturalLanguageSearchQuery(cleanQuery)
+          : { rawQuery: "", category: (searchCategory || "all") as any };
 
-        const countSql = `
-          SELECT COUNT(*) as total
-          FROM listings
-          WHERE verification_status != 'Delisted'
-            AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')${countFilter.whereSql}
-        `;
-        const totalCountRes: any = countFilter.params.length > 0 
-          ? await env.DB.prepare(countSql).bind(...countFilter.params).first()
-          : await env.DB.prepare(countSql).first();
-        const totalMatching = Number(totalCountRes?.total) || 0;
+        if (searchCategory && String(searchCategory).toLowerCase() !== "all") {
+          filters.category = String(searchCategory).toLowerCase() as any;
+        }
+        if (searchPropertyType) {
+          filters.propertyType = searchPropertyType;
+        }
+        filters.rawQuery = cleanQuery;
 
-        const querySql = `
-          SELECT listings.*, landlords.full_name as landlord_name
-          FROM listings
-          LEFT JOIN landlords ON listings.landlord_id = landlords.id
-          WHERE listings.verification_status != 'Delisted'
-            AND COALESCE(listings.verification_status, 'Active') NOT IN ('Hidden', 'Removed')${locationFilter.whereSql}
-          ORDER BY COALESCE(listings.is_premium, 0) DESC, listings.created_at DESC, listings.id DESC LIMIT ? OFFSET 0
-        `;
+        await env.DB.prepare("DELETE FROM whatsapp_search_state WHERE phone_number = ?").bind(phone).run();
 
-        const stmt = env.DB.prepare(querySql);
-        const { results } = await stmt.bind(...locationFilter.params, SEARCH_PAGE_SIZE).all();
+        const searchRes = await queryD1HardenedSearch(env.DB, filters, {
+          allowCityFallbackOnEmptySuburb: true,
+        });
+        const { results, totalMatching, nextCursor, hasMore, usedCityFallback, fallbackCityName } = searchRes;
 
         if (!results || results.length === 0) {
-          await env.DB.prepare("DELETE FROM whatsapp_search_state WHERE phone_number = ?").bind(phone).run();
           const catNote = categoryLabel ? ` (${categoryLabel})` : "";
           const locDisp = cleanQuery || "All Locations";
           replyText = `🏡 No active listings are available${catNote} in *"${locDisp}"* right now.\n\nNew properties are added regularly, so please try again some other time.\n\n💡 *You can also:*\n• Search a nearby or wider area like *Harare*, *Bulawayo*, or *All Locations*.\n• Tap *Search Again* to pick another category or commercial subtype.\n• Tap *Create a Listing* below to post a property on BunkBy!`;
@@ -2078,7 +2538,9 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
           const catSnippet = categoryLabel ? ` (${categoryLabel})` : "";
           const locSuffix = cleanQuery && cleanQuery.toLowerCase() !== "all" ? ` in "${cleanQuery}"` : "";
           const endNum = results.length;
-          const headerMsg = `🏡 *Showing 1–${endNum} of ${totalMatching}${catSnippet}${locSuffix}:*`;
+          const headerMsg = usedCityFallback && fallbackCityName
+            ? `🏡 *No exact listings in "${filters.suburb || cleanQuery}" — showing 1–${endNum} of ${totalMatching}${catSnippet} in ${fallbackCityName}:*`
+            : `🏡 *Showing 1–${endNum} of ${totalMatching}${catSnippet}${locSuffix}:*`;
           outboundQueue.push({ text: headerMsg, itemType: "intro" });
 
           for (let idx = 0; idx < results.length; idx++) {
@@ -2093,14 +2555,10 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
             });
           }
 
-          const lastRoom: any = results[results.length - 1];
-          const lastIsPremium = Number(lastRoom.is_premium) ? 1 : 0;
           const seenIds = results.map((r: any) => Number(r.id));
-          const searchKey = JSON.stringify({
-            cat: (searchCategory || "").toLowerCase(),
-            sub: searchPropertyType || "",
-            q: cleanQuery.toLowerCase()
-          });
+          const effectiveCat = filters.category && filters.category !== "all" ? String(filters.category) : "";
+          const effectiveProp = filters.propertyType || "";
+          const searchKey = buildCanonicalSearchKey(filters, cleanQuery);
 
           await env.DB.prepare(`
             INSERT INTO whatsapp_search_state (
@@ -2121,28 +2579,27 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
           `).bind(
             phone,
             searchKey,
-            JSON.stringify({ category: searchCategory, propertyType: searchPropertyType, query: cleanQuery }),
+            JSON.stringify(filters),
             totalMatching,
             endNum,
-            lastIsPremium,
-            String(lastRoom.created_at || ""),
-            Number(lastRoom.id),
+            nextCursor ? nextCursor.tier : 1,
+            nextCursor ? String(nextCursor.created_at || "") : null,
+            nextCursor ? Number(nextCursor.id) : null,
             JSON.stringify(seenIds)
           ).run();
 
-          const hasMore = endNum < totalMatching;
           const navButtons: Array<{ id: string; title: string }> = [];
-          const remainingCount = totalMatching - endNum;
+          const remainingCount = Math.max(0, totalMatching - endNum);
           if (hasMore) {
             navButtons.push({
-              id: encodePageButtonId(endNum, searchCategory || "all", searchPropertyType, cleanQuery),
+              id: encodePageButtonId(endNum, effectiveCat || "all", effectiveProp, cleanQuery),
               title: "⏩ Next 5 Results"
             });
             navButtons.push({ id: "CMD_SEARCH", title: "🔍 New Search" });
             navButtons.push({ id: "CMD_LIST", title: "🏡 Add Listing" });
           } else {
             navButtons.push({ id: "CMD_SEARCH", title: "🔍 Search Again" });
-            navButtons.push({ id: "CMD_MY_LISTINGS", title: "📋 My Listings" });
+            navButtons.push({ id: "CMD_REPORT_MENU", title: "🚩 Report Listing" });
             navButtons.push({ id: "CMD_LIST", title: "🏡 Add Listing" });
           }
 
@@ -2150,8 +2607,8 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
             ? `https://bunkby.com/?q=${encodeURIComponent(cleanQuery)}`
             : "https://bunkby.com";
           const footerText = hasMore
-            ? `📄 *Showing 1–${endNum} of ${totalMatching} matching properties* (${remainingCount} remaining).\nTap *Next 5 Results* below or browse full galleries on:\n🔗 ${searchWebUrl}`
-            : `✅ *End of results (${endNum} of ${totalMatching} shown)${locSuffix}.*\nView full details and photo galleries on:\n🔗 ${searchWebUrl}`;
+            ? `📄 *Showing 1–${endNum} of ${totalMatching} matching properties* (${remainingCount} remaining).\nReply *REPORT [ID]* to report any listing.\nTap *Next 5 Results* below or browse full galleries on:\n🔗 ${searchWebUrl}`
+            : `✅ *End of results (${endNum} of ${totalMatching} shown)${locSuffix}.*\nTap *Report Listing* or reply *REPORT [ID]* if you spot an issue.\n🔗 ${searchWebUrl}`;
 
           outboundQueue.push({
             text: footerText,
@@ -3170,7 +3627,115 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     }
 
     // -------------------------------------------------------------
-    // PRIORITY 3: START NEW LISTING CREATION (No Active Session)
+    // PRIORITY 2.5: WHATSAPP LISTING REPORTING FLOW (Tenant / Seeker)
+    // Supports: CMD_REPORT_MENU button, REPORT_PICK_{id}, or text "REPORT [ID]"
+    // -------------------------------------------------------------
+    else if (
+      buttonPayload === "CMD_REPORT_MENU" ||
+      buttonPayload?.startsWith("REPORT_PICK_") ||
+      lowerText === "report" ||
+      lowerText === "report listing" ||
+      /^(?:report|flag)(?:\s+listing)?\s+#?\d+$/i.test(lowerText)
+    ) {
+      const dispatchedIds = await getConfirmedDispatchedListings(dbAdapter, phone);
+      const pickMatch = buttonPayload?.match(/^REPORT_PICK_(\d+)$/);
+      const textReportMatch = lowerText.match(/^(?:report|flag)(?:\s+listing)?\s+#?(\d+)$/i);
+      const targetId = pickMatch
+        ? Number(pickMatch[1])
+        : textReportMatch
+        ? Number(textReportMatch[1])
+        : 0;
+
+      if (targetId > 0) {
+        if (!dispatchedIds.includes(targetId)) {
+          replyText =
+            `❌ Listing *#${targetId}* was not recently sent to you in this WhatsApp chat.\n\n` +
+            `Please search for properties first, then reply *REPORT [ID]* on a listing card you viewed.`;
+          buttonsToSend = [{ id: "CMD_SEARCH", title: "🔍 Search Stays" }];
+          actionTaken = "REPORT_NOT_DISPATCHED";
+        } else {
+          const listing: any = await env.DB.prepare(
+            "SELECT id, title, business_name, suburb, verification_status FROM listings WHERE id = ?"
+          ).bind(targetId).first();
+          const status = String(listing?.verification_status || "");
+          if (!listing || status === "Hidden" || status === "Removed" || status === "Delisted") {
+            replyText = `❌ Listing *#${targetId}* is no longer active on BunkBy.`;
+            actionTaken = "REPORT_LISTING_UNAVAILABLE";
+          } else {
+            const listingTitle = String(listing.business_name || listing.title || `Listing #${targetId}`);
+            const reportSessionPayload = JSON.stringify({
+              reportListingId: targetId,
+              reportListingTitle: listingTitle,
+            });
+            await env.DB.prepare(`
+              INSERT INTO chatbot_sessions (phone_number, current_step, collected_data, updated_at)
+              VALUES (?, 'AWAITING_REPORT_DETAILS', ?, CURRENT_TIMESTAMP)
+              ON CONFLICT(phone_number) DO UPDATE SET
+                current_step = 'AWAITING_REPORT_DETAILS',
+                collected_data = ?,
+                updated_at = CURRENT_TIMESTAMP
+            `).bind(phone, reportSessionPayload, reportSessionPayload).run();
+
+            replyText =
+              `🚩 *Report Listing #${targetId}* (${listingTitle})\n\n` +
+              `Please briefly explain why you are reporting this listing _(at least 5 characters, e.g. wrong price, already occupied, misleading photos, suspected scam)_:`;
+            buttonsToSend = [{ id: "BTN_CANCEL", title: "❌ Cancel" }];
+            actionTaken = "REPORT_PROMPT_DETAILS";
+          }
+        }
+      } else {
+        // Interactive report picker from recently dispatched listings
+        if (dispatchedIds.length === 0) {
+          replyText =
+            `🚩 *Report a Listing*\n\n` +
+            `Please search for properties first so we know which property you'd like to report, then reply *REPORT [ID]* (for example: *REPORT 42*).`;
+          buttonsToSend = [{ id: "CMD_SEARCH", title: "🔍 Search Stays" }];
+          actionTaken = "REPORT_NO_DISPATCHED_LISTINGS";
+        } else {
+          const recentSlice = dispatchedIds.slice(0, 8);
+          const placeholders = recentSlice.map(() => "?").join(", ");
+          const { results: recentRows } = await env.DB.prepare(
+            `SELECT id, title, business_name, suburb, price
+             FROM listings
+             WHERE id IN (${placeholders})
+               AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed', 'Delisted')`
+          ).bind(...recentSlice).all();
+
+          const activeRows = (recentRows || []) as any[];
+          if (activeRows.length === 0) {
+            replyText = `🚩 None of your recently viewed listings are currently active. Reply *SEARCH* to browse active properties.`;
+            buttonsToSend = [{ id: "CMD_SEARCH", title: "🔍 Search Stays" }];
+            actionTaken = "REPORT_NO_ACTIVE_DISPATCHED";
+          } else {
+            replyText = `🚩 *Select a Listing to Report*\n\nTap *Choose Listing* below to flag a property you viewed, or reply *REPORT [ID]*:`;
+            listToSend = {
+              header: "Report Listing",
+              button: "Choose Listing",
+              footer: "Reply CANCEL anytime to exit",
+              sections: [
+                {
+                  title: "Recently Viewed Properties",
+                  rows: activeRows.slice(0, 8).map((r) => ({
+                    id: `REPORT_PICK_${r.id}`,
+                    title: `#${r.id} ${String(r.business_name || r.title || "Property").slice(0, 16)}`,
+                    description: `${r.suburb || "Zimbabwe"} · $${r.price}`,
+                  })),
+                },
+                {
+                  title: "Options",
+                  rows: [{ id: "BTN_CANCEL", title: "❌ Cancel", description: "Return to main menu" }],
+                },
+              ],
+            };
+            actionTaken = "REPORT_PICKER_SENT";
+          }
+        }
+      }
+    }
+
+    // -------------------------------------------------------------
+    // PRIORITY 3: LANDLORD COMMANDS (LIST, ANALYTICS, MY LISTINGS / DELETE)
+    // Authenticated via persistent 30-day WhatsApp sessions (PIN once)
     // -------------------------------------------------------------
     else if (
       buttonPayload === "CMD_LIST" ||
@@ -3188,135 +3753,8 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       lowerText.includes("create a listing") ||
       lowerText.includes("post a room") ||
       lowerText.includes("post room") ||
-      lowerText.includes("list room")
-    ) {
-      let landlord = await env.DB.prepare("SELECT * FROM landlords WHERE id = ?").bind(phoneId).first();
-      if (!landlord) {
-        await env.DB.prepare(`
-          INSERT INTO landlords (id, full_name, verification_status)
-          VALUES (?, ?, 'pending')
-        `).bind(phoneId, name || `WhatsApp Host (${phone})`).run();
-        landlord = await env.DB.prepare("SELECT * FROM landlords WHERE id = ?").bind(phoneId).first();
-      }
-
-      const initialData = JSON.stringify({
-        phone_number: phone,
-        landlord_id: phoneId,
-        landlord_name: landlord?.full_name || name || "WhatsApp Host",
-        contact_phone: phone,
-        photos: []
-      });
-
-      await env.DB.prepare(`
-        INSERT INTO chatbot_sessions (phone_number, current_step, collected_data, updated_at)
-        VALUES (?, 'AWAITING_CATEGORY', ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(phone_number) DO UPDATE SET
-          current_step = 'AWAITING_CATEGORY',
-          collected_data = ?,
-          updated_at = CURRENT_TIMESTAMP
-      `).bind(phone, initialData, initialData).run();
-
-      replyText = `🏡 *Welcome to BunkBy Property Listing!*\nLet's get your property posted on Zimbabwe's direct marketplace.\n\n*Step 1/11: Choose Property Category*\nTap *Choose Category* below to select from:\n• 🏠 Residential Rentals\n• 🏨 Hospitality & Stays\n• 🏢 Commercial Properties\n• 🎓 Student Accommodation`;
-      listToSend = buildListingCategoryList();
-      actionTaken = "LISTING_STEP_CATEGORY";
-    }
-
-    // -------------------------------------------------------------
-    // PRIORITY 3.5: LANDLORD PROPERTY ANALYTICS COMMANDS (No Active Session)
-    // Supports: MY STATS, TODAY STATS, WEEKLY REPORT, MONTHLY REPORT, PROPERTY STATS [ID]
-    // -------------------------------------------------------------
-    else if (parseWhatsAppAnalyticsCommand(text, buttonPayload)) {
-      const analyticsCmd = parseWhatsAppAnalyticsCommand(text, buttonPayload)!;
-      const analyticsDb = createD1AnalyticsAdapter(env.DB);
-      const verified = await verifyWhatsAppAnalyticsLandlord(analyticsDb, phone);
-
-      if (!verified.authorized || !verified.landlordId) {
-        replyText =
-          `🔐 *Landlord Verification Required*\n\n` +
-          `Your WhatsApp number (${phone}) is not currently linked to a verified or registered BunkBy landlord account.\n\n` +
-          `To access property analytics on WhatsApp:\n` +
-          `1. Create or log in to your landlord account at https://bunkby.com/ using this exact phone number.\n` +
-          `2. Complete your Security PIN or landlord verification.\n\n` +
-          `Once verified, reply *MY STATS* anytime!`;
-        buttonsToSend = [
-          { id: "CMD_LIST", title: "🏡 Post Property" },
-          { id: "CMD_SEARCH", title: "🔍 Search Stays" }
-        ];
-        actionTaken = "ANALYTICS_AUTH_REQUIRED";
-      } else if (analyticsCmd.kind === "PROPERTY_HELP") {
-        replyText =
-          `📊 *BunkBy Property Analytics*\n\n` +
-          `To view analytics for a specific listing, reply:\n` +
-          `• *PROPERTY STATS [ID]* (e.g. *PROPERTY STATS 12*)\n\n` +
-          `Or check your overall performance:\n` +
-          `• *MY STATS*\n` +
-          `• *TODAY STATS*\n` +
-          `• *WEEKLY REPORT*\n` +
-          `• *MONTHLY REPORT*`;
-        buttonsToSend = [
-          { id: "CMD_MY_STATS", title: "📊 My Stats" },
-          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
-        ];
-        actionTaken = "ANALYTICS_HELP";
-      } else if (analyticsCmd.kind === "PROPERTY") {
-        const result = await getLandlordAnalytics(analyticsDb, {
-          requesterId: verified.landlordId,
-          isAdmin: Boolean(verified.isAdmin),
-          filterListingId: analyticsCmd.listingId,
-        });
-
-        if (result.notFound) {
-          replyText = `⚠️ Property #${analyticsCmd.listingId} was not found.\n\nReply *MY LISTINGS* to view your properties and their IDs.`;
-          buttonsToSend = [
-            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
-            { id: "CMD_MY_STATS", title: "📊 My Stats" }
-          ];
-          actionTaken = "ANALYTICS_NOT_FOUND";
-        } else if (result.forbidden || result.properties.length === 0) {
-          replyText =
-            `⛔ *Access Denied*\n\n` +
-            `You can only view analytics for properties owned by your verified BunkBy landlord account.\n\n` +
-            `Reply *MY STATS* or *MY LISTINGS* to check your own properties.`;
-          buttonsToSend = [
-            { id: "CMD_MY_STATS", title: "📊 My Stats" },
-            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
-          ];
-          actionTaken = "ANALYTICS_FORBIDDEN";
-        } else {
-          replyText = formatWhatsAppPropertyReport(result.properties[0], "ALL");
-          buttonsToSend = [
-            { id: "CMD_MY_STATS", title: "📊 Portfolio Stats" },
-            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
-          ];
-          actionTaken = "ANALYTICS_PROPERTY_REPORT";
-        }
-      } else {
-        const focus =
-          analyticsCmd.kind === "TODAY"
-            ? "TODAY"
-            : analyticsCmd.kind === "WEEKLY"
-            ? "WEEKLY"
-            : analyticsCmd.kind === "MONTHLY"
-            ? "MONTHLY"
-            : "ALL";
-        const result = await getLandlordAnalytics(analyticsDb, {
-          requesterId: verified.landlordId,
-          isAdmin: Boolean(verified.isAdmin),
-        });
-        replyText = formatWhatsAppPortfolioReport(result, focus);
-        buttonsToSend = [
-          { id: "CMD_TODAY_STATS", title: "📅 Today Stats" },
-          { id: "CMD_WEEKLY_REPORT", title: "📈 Weekly Report" },
-          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
-        ];
-        actionTaken = `ANALYTICS_${focus}_REPORT`;
-      }
-    }
-
-    // -------------------------------------------------------------
-    // PRIORITY 4: LANDLORD DELETE & MANAGE LISTINGS
-    // -------------------------------------------------------------
-    else if (
+      lowerText.includes("list room") ||
+      Boolean(parseWhatsAppAnalyticsCommand(text, buttonPayload)) ||
       buttonPayload === "CMD_MY_LISTINGS" ||
       buttonPayload === "CMD_DELETE_LISTINGS" ||
       buttonPayload?.startsWith("DEL_CONFIRM_") ||
@@ -3329,117 +3767,154 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       lowerText.startsWith("delete ") ||
       lowerText.startsWith("del ")
     ) {
-      // 1. If confirming a specific deletion via button payload or "delete [id]"
-      const confirmMatch = buttonPayload?.match(/^DEL_CONFIRM_(\d+)$/);
-      const promptMatch = buttonPayload?.match(/^DEL_PROMPT_(\d+)$/);
-      const textIdMatch = lowerText.match(/^(?:delete|del|remove)\s+(\d+)$/);
+      const analyticsCmd = parseWhatsAppAnalyticsCommand(text, buttonPayload);
+      const isListCmd =
+        buttonPayload === "CMD_LIST" ||
+        buttonPayload === "CMD_START_LISTING" ||
+        lowerText === "list" ||
+        lowerText === "register" ||
+        lowerText === "post" ||
+        lowerText === "create a listing" ||
+        lowerText === "create listing" ||
+        lowerText === "new listing" ||
+        lowerText === "list property" ||
+        lowerText === "post a room" ||
+        lowerText === "add room" ||
+        lowerText.includes("create listing") ||
+        lowerText.includes("create a listing") ||
+        lowerText.includes("post a room") ||
+        lowerText.includes("post room") ||
+        lowerText.includes("list room");
 
-      if (confirmMatch) {
-        const delId = confirmMatch[1];
-        const last9 = phone.replace(/\D/g, "").slice(-9);
-        // Mark listing as Delisted
-        await env.DB.prepare(`
-          UPDATE listings 
-          SET verification_status = 'Delisted' 
-          WHERE id = ? AND (
-            landlord_id = ? OR 
-            contact_phone = ? OR 
-            contact_phone LIKE ? OR 
-            contact_phone LIKE ?
-          )
-        `).bind(delId, phoneId, phone, `%${last9}%`, `%${phone}%`).run();
+      const intendedAction = isListCmd
+        ? "LIST"
+        : analyticsCmd
+        ? "ANALYTICS"
+        : "MY_LISTINGS";
 
-        replyText = `🗑️ *Listing #${delId} has been successfully deleted!*\n\nIt has been removed from BunkBy searches and the website.`;
-        buttonsToSend = [
-          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
-          { id: "CMD_LIST", title: "🏡 Create a Listing" },
-          { id: "CMD_SEARCH", title: "🔍 Search Stays" }
-        ];
-        actionTaken = "LISTING_DELETED";
-      } else if (promptMatch || textIdMatch) {
-        const targetId = promptMatch ? promptMatch[1] : textIdMatch![1];
-        // Find listing to confirm ownership
-        const last9 = phone.replace(/\D/g, "").slice(-9);
-        const targetListing = await env.DB.prepare(`
-          SELECT id, title, suburb FROM listings 
-          WHERE id = ? AND verification_status != 'Delisted'
-            AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed') AND (
-            landlord_id = ? OR 
-            contact_phone = ? OR 
-            contact_phone LIKE ? OR 
-            contact_phone LIKE ?
-          )
-        `).bind(targetId, phoneId, phone, `%${last9}%`, `%${phone}%`).first();
+      // 1. Check active persistent WhatsApp landlord session (no PIN re-prompt)
+      const activeWaSession = await getActiveWhatsAppLandlordSession(dbAdapter, {
+        rawPhone: phone,
+        sealingSecret,
+        fallbackSealingSecrets,
+        touch: true,
+        onDiagnostic: handleSessionDiagnostic,
+      });
 
-        if (!targetListing) {
-          replyText = `⚠️ Listing #${targetId} was not found under your phone number (${phone}).\n\nReply *my listings* to view your active properties.`;
-          actionTaken = "DELETE_NOT_FOUND";
+      if (activeWaSession) {
+        if (intendedAction === "ANALYTICS" && analyticsCmd) {
+          await runAnalyticsCommand(analyticsCmd, activeWaSession.id, activeWaSession.isAdmin);
+        } else if (intendedAction === "MY_LISTINGS") {
+          await runMyListingsCommand(activeWaSession.id, text, buttonPayload);
         } else {
-          replyText = `⚠️ *Confirm Deletion of Listing #${targetListing.id}*\n\n"${targetListing.title}" in ${targetListing.suburb}\n\nAre you sure you want to delete this listing? It will be removed immediately.`;
-          buttonsToSend = [
-            { id: `DEL_CONFIRM_${targetListing.id}`, title: "🗑️ Yes, Delete" },
-            { id: "CMD_MY_LISTINGS", title: "❌ Cancel / Keep" }
-          ];
-          actionTaken = "DELETE_CONFIRMATION_PROMPT";
+          await startListingFlowForLandlord(activeWaSession.id, activeWaSession.name);
         }
       } else {
-        // List all active listings owned by this phone number
-        const myProperties = await env.DB.prepare(`
-          SELECT id, title, suburb, price, rent_cycle, property_type 
-          FROM listings 
-          WHERE verification_status != 'Delisted'
-            AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')
-            AND (landlord_id = ? OR contact_phone = ? OR contact_phone LIKE ?)
-          ORDER BY id DESC LIMIT 10
-        `).bind(phoneId, phone, `%${phone.slice(-9)}%`).all();
+        // 2. No active WhatsApp session — check existing landlord account
+        const existingLandlord = await findLandlordByPhone(env.DB, phone);
 
-        const items = myProperties?.results || [];
-        const itemIds = (items as any[])
-          .map((i) => Number(i.id))
-          .filter((id) => Number.isInteger(id) && id > 0);
-        const viewCounts = itemIds.length > 0
-          ? await getPublicListingViewCounts(createD1AnalyticsAdapter(env.DB), itemIds)
-          : {};
+        if (!existingLandlord) {
+          if (intendedAction === "LIST") {
+            // Streamlined WhatsApp landlord registration (no silent stub insert!)
+            const regSeed = JSON.stringify({
+              intendedAction: "LIST",
+              phone_number: phone,
+            });
+            await env.DB.prepare(`
+              INSERT INTO chatbot_sessions (phone_number, current_step, collected_data, updated_at)
+              VALUES (?, 'AWAITING_REG_FULLNAME', ?, CURRENT_TIMESTAMP)
+              ON CONFLICT(phone_number) DO UPDATE SET
+                current_step = 'AWAITING_REG_FULLNAME',
+                collected_data = ?,
+                updated_at = CURRENT_TIMESTAMP
+            `).bind(phone, regSeed, regSeed).run();
 
-        if (items.length === 0) {
-          replyText = `📋 *You currently have no active listings on BunkBy.*\n\nWould you like to list a property?`;
-          buttonsToSend = [
-            { id: "CMD_LIST", title: "🏡 Create a Listing" },
-            { id: "CMD_SEARCH", title: "🔍 Search Stays" }
-          ];
-          actionTaken = "NO_MY_LISTINGS";
-        } else if (items.length === 1) {
-          const single = items[0] as any;
-          const views = viewCounts[String(single.id)] || 0;
-          replyText = `📋 *Your Active BunkBy Listing:*\n\n` +
-            `• *#${single.id}:* ${single.title}\n` +
-            `• *Location:* ${single.suburb}\n` +
-            `• *Rate:* $${single.price}/${single.rent_cycle || "month"}\n` +
-            `• *Views:* ${views}\n\n` +
-            `Reply *PROPERTY STATS ${single.id}* for full analytics, or *delete ${single.id}* to remove:`;
-          buttonsToSend = [
-            { id: `CMD_PROPERTY_STATS_${single.id}`, title: "📊 Property Stats" },
-            { id: `DEL_PROMPT_${single.id}`, title: `🗑️ Delete #${single.id}` },
-            { id: "CMD_LIST", title: "🏡 Add Another" }
-          ];
-          actionTaken = "MY_LISTINGS_SINGLE";
-        } else {
-          let listSummary = `📋 *Your Active BunkBy Listings (${items.length}):*\n\n`;
-          for (const item of items as any[]) {
-            const views = viewCounts[String(item.id)] || 0;
-            listSummary += `• *#${item.id}*: ${item.title} (${item.suburb}) - $${item.price} · ${views} views\n  _Reply *PROPERTY STATS ${item.id}* or *delete ${item.id}*_\n\n`;
+            replyText =
+              `🏡 *Create Your BunkBy Landlord Account*\n\n` +
+              `We'll set up your account using your WhatsApp number (+${normalizeCanonicalWhatsAppPhone(phone)}).\n\n` +
+              `*Step 1 of 3:* Please reply with your *Full Name* (e.g. *Tendai Moyo*):`;
+            buttonsToSend = [{ id: "BTN_CANCEL", title: "❌ Cancel" }];
+            actionTaken = "REG_PROMPT_FULLNAME";
+          } else {
+            replyText =
+              `🔐 *No Landlord Account Found*\n\n` +
+              `Your WhatsApp number (${phone}) does not have a BunkBy landlord account yet.\n\n` +
+              `Tap *Post Property* to register your landlord account in 3 quick steps and start managing listings & analytics!`;
+            buttonsToSend = [
+              { id: "CMD_LIST", title: "🏡 Post Property" },
+              { id: "CMD_SEARCH", title: "🔍 Search Stays" }
+            ];
+            actionTaken = "LANDLORD_ACCOUNT_REQUIRED";
           }
-          listSummary += `Reply *MY STATS* for your portfolio analytics, or tap below:`;
-          replyText = listSummary;
+        } else {
+          const statusLower = String(existingLandlord.verification_status || "").toLowerCase().trim();
+          if (statusLower === "suspended" || statusLower === "banned" || statusLower === "removed") {
+            replyText = `⛔ Your BunkBy landlord account is currently suspended. Please contact BunkBy support.`;
+            actionTaken = "LANDLORD_SUSPENDED";
+          } else if (!existingLandlord.account_pin || String(existingLandlord.account_pin).trim() === "") {
+            // Security requirement: Block phone-only claims on unpinned legacy accounts; verify via OTP first
+            const resetRes = await issueLandlordPinResetCode(env.DB, phone);
+            if (!resetRes.ok) {
+              replyText =
+                resetRes.reason === "RATE_LIMITED"
+                  ? `⏳ *Too many verification attempts.* Please wait ${resetRes.retryMinutes || 15} minutes before verifying ownership.`
+                  : `⚠️ Unable to initiate ownership verification right now.`;
+              actionTaken = "UNPINNED_OTP_ISSUE_FAILED";
+            } else {
+              const otpState = JSON.stringify({
+                landlordId: Number(existingLandlord.id),
+                landlordName: String(existingLandlord.full_name || name || "Landlord"),
+                intendedAction,
+                intendedText: text,
+                intendedPayload: buttonPayload || "",
+              });
+              await env.DB.prepare(`
+                INSERT INTO chatbot_sessions (phone_number, current_step, collected_data, updated_at)
+                VALUES (?, 'AWAITING_UNPINNED_OTP', ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(phone_number) DO UPDATE SET
+                  current_step = 'AWAITING_UNPINNED_OTP',
+                  collected_data = ?,
+                  updated_at = CURRENT_TIMESTAMP
+              `).bind(phone, otpState, otpState).run();
 
-          // Provide quick analytics & delete buttons
-          const firstItem = items[0] as any;
-          buttonsToSend = [
-            { id: "CMD_MY_STATS", title: "📊 My Stats" },
-            { id: `DEL_PROMPT_${firstItem.id}`, title: `🗑️ Delete #${firstItem.id}` },
-            { id: "CMD_LIST", title: "🏡 Add Listing" }
-          ];
-          actionTaken = "MY_LISTINGS_MULTIPLE";
+              replyText =
+                `🔐 *Account Security Verification Required*\n\n` +
+                `Your BunkBy landlord account (*${existingLandlord.full_name || "Landlord"}*) does not have a Security PIN set yet.\n\n` +
+                `To verify ownership and set your PIN, reply with this 6-digit verification code:\n\n` +
+                `*${resetRes.code}*\n\n` +
+                `_(Valid for ${resetRes.expiresMinutes} minutes, single use only)_`;
+              buttonsToSend = [{ id: "BTN_CANCEL", title: "❌ Cancel" }];
+              actionTaken = "UNPINNED_OTP_SENT";
+            }
+          } else {
+            // Existing landlord with PIN -> prompt PIN once to establish 30d persistent WhatsApp session
+            const authState = JSON.stringify({
+              landlordId: Number(existingLandlord.id),
+              landlordName: String(existingLandlord.full_name || "Landlord"),
+              intendedAction,
+              intendedText: text,
+              intendedPayload: buttonPayload || "",
+              pinAttempts: 0,
+            });
+            await env.DB.prepare(`
+              INSERT INTO chatbot_sessions (phone_number, current_step, collected_data, updated_at)
+              VALUES (?, 'AWAITING_LANDLORD_PIN_AUTH', ?, CURRENT_TIMESTAMP)
+              ON CONFLICT(phone_number) DO UPDATE SET
+                current_step = 'AWAITING_LANDLORD_PIN_AUTH',
+                collected_data = ?,
+                updated_at = CURRENT_TIMESTAMP
+            `).bind(phone, authState, authState).run();
+
+            replyText =
+              `🔐 *Landlord Sign-In*\n\n` +
+              `Welcome back, *${existingLandlord.full_name || "Landlord"}*!\n` +
+              `Enter your *4 to 8 digit Security PIN* once to sign in (your WhatsApp session stays logged in for up to 30 days):`;
+            buttonsToSend = [
+              { id: "CMD_RESET_PIN", title: "🔑 Forgot PIN" },
+              { id: "BTN_CANCEL", title: "❌ Cancel" }
+            ];
+            actionTaken = "LANDLORD_PIN_PROMPT";
+          }
         }
       }
     }
@@ -3470,10 +3945,10 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
 
       if (targetId) {
         const listing = await env.DB.prepare(
-          "SELECT * FROM listings WHERE id = ? AND COALESCE(verification_status, 'Active') NOT IN ('Delisted', 'Hidden', 'Removed')"
+          `SELECT * FROM listings WHERE id = ? AND ${publicActiveListingSqlWhere("")}`
         ).bind(targetId).first();
 
-        if (!listing) {
+        if (!listing || !isPublicListingEligible(listing)) {
           replyText = `⚠️ Listing #${targetId} was not found. Reply *search* to find active properties!`;
           buttonsToSend = [
             { id: "CMD_SEARCH", title: "🔍 Search Stays" },
@@ -3547,63 +4022,11 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     // PRIORITY 5: ACCOMMODATION SEARCH (No Active Session)
     // -------------------------------------------------------------
     else if (
-      buttonPayload?.startsWith("PAGE_") ||
-      buttonPayload?.startsWith("SEARCH_CAT_") ||
-      buttonPayload?.startsWith("SEARCH_SUBTYPE_") ||
-      buttonPayload === "CMD_SEARCH" ||
-      buttonPayload === "CMD_SEARCH_MENU" ||
-      lowerText === "search" ||
+      detectWhatsAppSearchIntent(text, buttonPayload) ||
       lowerText === "1" ||
       lowerText === "2" ||
       lowerText === "3" ||
-      lowerText === "4" ||
-      lowerText === "residential" ||
-      lowerText === "hospitality" ||
-      lowerText === "commercial" ||
-      lowerText === "student" ||
-      lowerText === "student accommodation" ||
-      lowerText === "guesthouse" ||
-      lowerText === "lodge" ||
-      lowerText.startsWith("search ") ||
-      lowerText.startsWith("find ") ||
-      lowerText.startsWith("show ") ||
-      lowerText.startsWith("looking for ") ||
-      lowerText.includes("all available") ||
-      lowerText.includes("all properties") ||
-      lowerText.includes("properties") ||
-      lowerText.includes("accommodation") ||
-      lowerText.includes("zimbabwe") ||
-      lowerText.includes("room") ||
-      lowerText.includes("cottage") ||
-      lowerText.includes("apartment") ||
-      lowerText.includes("flat") ||
-      lowerText.includes("lodge") ||
-      lowerText.includes("guest house") ||
-      lowerText.includes("shop") ||
-      lowerText.includes("warehouse") ||
-      lowerText.includes("office") ||
-      lowerText.includes("stall") ||
-      lowerText.includes("table") ||
-      lowerText.includes("hostel") ||
-      lowerText.includes("boarding") ||
-      lowerText.includes("harare") ||
-      lowerText.includes("bulawayo") ||
-      lowerText.includes("mutare") ||
-      lowerText.includes("gweru") ||
-      lowerText.includes("kadoma") ||
-      lowerText.includes("kariba") ||
-      lowerText.includes("nyanga") ||
-      lowerText.includes("bindura") ||
-      lowerText.includes("chivhu") ||
-      lowerText.includes("victoria falls") ||
-      lowerText.includes("mount pleasant") ||
-      lowerText.includes("mt pleasant") ||
-      lowerText.includes("avonlea") ||
-      lowerText.includes("avondale") ||
-      lowerText.includes("borrowdale") ||
-      lowerText.includes("belvedere") ||
-      lowerText.includes("avenues") ||
-      lowerText.includes("msasa")
+      lowerText === "4"
     ) {
       // Initiate a conversational SEARCH SESSION with Category Selection
       if (buttonPayload === "CMD_SEARCH" || buttonPayload === "CMD_SEARCH_MENU" || lowerText === "search") {
@@ -3620,7 +4043,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
         listToSend = buildSearchCategoryList();
         actionTaken = "SEARCH_PROMPT_CATEGORY";
       } else {
-        let cleanQuery = text.replace(/^(search|find|show|looking for|i want a|need a)\s*/i, "").trim();
+        let cleanQuery = text.replace(/^(?:search|find|show|looking\s+for|i\s+want\s+a|i\s+need\s+a|need\s+a)\s+/i, "").trim();
         let searchOffset = 0;
         let paginatedCategory = "";
         let paginatedPropertyType = "";
@@ -3716,22 +4139,59 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
           }
         } else {
           // Direct natural-language or paginated search (5 results per page)
-          const locationFilter = paginatedCategory || paginatedPropertyType
-            ? buildCategoryAndLocationClauses(paginatedCategory, cleanQuery, "listings", paginatedPropertyType)
-            : (cleanQuery ? buildLocationSearchClauses(cleanQuery, "listings") : { whereSql: "", params: [] });
-          const countFilter = paginatedCategory || paginatedPropertyType
-            ? buildCategoryAndLocationClauses(paginatedCategory, cleanQuery, "", paginatedPropertyType)
-            : (cleanQuery ? buildLocationSearchClauses(cleanQuery) : { whereSql: "", params: [] });
-
-          const searchKey = JSON.stringify({
-            cat: (paginatedCategory || "").toLowerCase(),
-            sub: paginatedPropertyType || "",
-            q: cleanQuery.toLowerCase()
-          });
-
           const existingSearchState = await env.DB.prepare(
             "SELECT * FROM whatsapp_search_state WHERE phone_number = ?"
           ).bind(phone).first();
+
+          let activeFilters: UnifiedSearchFilters;
+          let displayQuery = cleanQuery;
+
+          if (isPageClick && existingSearchState?.filters_json) {
+            let restored: UnifiedSearchFilters | null = null;
+            try {
+              const parsedStored = JSON.parse(existingSearchState.filters_json) as UnifiedSearchFilters;
+              const storedCat = parsedStored.category && parsedStored.category !== "all" ? String(parsedStored.category) : "";
+              const storedProp = parsedStored.propertyType || "";
+              const storedQ = String(parsedStored.rawQuery || "").trim().slice(0, 80).toLowerCase();
+              const pageQ = cleanQuery.trim().slice(0, 80).toLowerCase();
+              const sameCat = (paginatedCategory || "").toLowerCase() === storedCat.toLowerCase();
+              const sameProp = (paginatedPropertyType || "").toLowerCase() === storedProp.toLowerCase();
+              if (sameCat && sameProp && (!pageQ || storedQ.startsWith(pageQ) || pageQ === storedQ)) {
+                restored = parsedStored;
+              }
+            } catch {
+              restored = null;
+            }
+            if (restored) {
+              activeFilters = { ...restored };
+              displayQuery = String(restored.rawQuery ?? cleanQuery);
+            } else {
+              activeFilters = cleanQuery
+                ? parseNaturalLanguageSearchQuery(cleanQuery)
+                : { rawQuery: "", category: "all" };
+            }
+            if (paginatedCategory) {
+              activeFilters.category = paginatedCategory as any;
+            }
+            if (paginatedPropertyType) {
+              activeFilters.propertyType = paginatedPropertyType;
+            }
+          } else {
+            activeFilters = cleanQuery
+              ? parseNaturalLanguageSearchQuery(cleanQuery)
+              : { rawQuery: "", category: "all" };
+            if (paginatedCategory) {
+              activeFilters.category = paginatedCategory as any;
+            }
+            if (paginatedPropertyType) {
+              activeFilters.propertyType = paginatedPropertyType;
+            }
+            activeFilters.rawQuery = cleanQuery;
+          }
+
+          const effectiveCat = activeFilters.category && activeFilters.category !== "all" ? String(activeFilters.category) : "";
+          const effectiveProp = activeFilters.propertyType || "";
+          const searchKey = buildCanonicalSearchKey(activeFilters, displayQuery);
 
           // Repeated click guard: prevent sending duplicate properties if user taps an already-dispatched Next button
           if (
@@ -3744,7 +4204,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
             const totalStored = Number(existingSearchState.total_matching || dispatched);
             actionTaken = "SEARCH_DUPLICATE_PAGE_GUARDED";
             if (dispatched < totalStored) {
-              const nextBtnId = encodePageButtonId(dispatched, paginatedCategory || "all", paginatedPropertyType, cleanQuery);
+              const nextBtnId = encodePageButtonId(dispatched, effectiveCat || "all", effectiveProp, displayQuery);
               replyText = `ℹ️ *Results 1–${dispatched} of ${totalStored} were already sent above.*\nTap *Next 5 Results* below to view the next batch (${totalStored - dispatched} remaining), or start a new search.`;
               buttonsToSend = [
                 { id: nextBtnId, title: "⏩ Next 5 Results" },
@@ -3760,23 +4220,9 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
               ];
             }
           } else {
-            const countSql = `
-              SELECT COUNT(*) as total
-              FROM listings
-              WHERE verification_status != 'Delisted'
-                AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')${countFilter.whereSql}
-            `;
-            const totalCountRes: any = countFilter.params.length > 0 
-              ? await env.DB.prepare(countSql).bind(...countFilter.params).first()
-              : await env.DB.prepare(countSql).first();
-            const totalMatching = Number(totalCountRes?.total) || 0;
-
             let seenIds: number[] = [];
-            let useCursor = false;
-            let cursorIsPremium = 0;
-            let cursorCreatedAt = "";
-            let cursorId = 0;
             let startOffset = searchOffset;
+            const queryFilters: UnifiedSearchFilters = { ...activeFilters };
 
             if (
               isPageClick &&
@@ -3789,40 +4235,33 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
               } catch {
                 seenIds = [];
               }
-              if (existingSearchState.cursor_created_at && existingSearchState.cursor_id) {
-                useCursor = true;
-                cursorIsPremium = Number(existingSearchState.cursor_is_premium ?? 0) ? 1 : 0;
-                cursorCreatedAt = String(existingSearchState.cursor_created_at);
-                cursorId = Number(existingSearchState.cursor_id);
+              if (existingSearchState.cursor_created_at && existingSearchState.cursor_id !== null && existingSearchState.cursor_id !== undefined) {
+                queryFilters.cursorTier = Number(existingSearchState.cursor_is_premium ?? 1);
+                queryFilters.cursorCreatedAt = String(existingSearchState.cursor_created_at);
+                queryFilters.cursorId = Number(existingSearchState.cursor_id);
+              } else {
+                queryFilters.offset = searchOffset;
               }
+              queryFilters.excludeIds = seenIds;
               startOffset = Number(existingSearchState.dispatched_count || searchOffset);
+            } else if (isPageClick && searchOffset > 0) {
+              if (existingSearchState && existingSearchState.search_key === searchKey) {
+                try {
+                  seenIds = JSON.parse(existingSearchState.seen_ids || "[]");
+                } catch {
+                  seenIds = [];
+                }
+                queryFilters.excludeIds = seenIds;
+              }
+              queryFilters.offset = searchOffset;
             } else if (!isPageClick) {
               await env.DB.prepare("DELETE FROM whatsapp_search_state WHERE phone_number = ?").bind(phone).run();
             }
 
-            let extraWhere = "";
-            const pageBindParams: any[] = [...locationFilter.params];
-            if (seenIds.length > 0) {
-              extraWhere += ` AND listings.id NOT IN (${seenIds.map(() => "?").join(", ")})`;
-              pageBindParams.push(...seenIds);
-            }
-            if (useCursor) {
-              extraWhere += ` AND (COALESCE(listings.is_premium, 0) < ? OR (COALESCE(listings.is_premium, 0) = ? AND (listings.created_at < ? OR (listings.created_at = ? AND listings.id < ?))))`;
-              pageBindParams.push(cursorIsPremium, cursorIsPremium, cursorCreatedAt, cursorCreatedAt, cursorId);
-            }
-
-            const sqlOffset = useCursor ? 0 : Math.max(0, searchOffset);
-            const querySql = `
-              SELECT listings.*, landlords.full_name as landlord_name
-              FROM listings
-              LEFT JOIN landlords ON listings.landlord_id = landlords.id
-              WHERE listings.verification_status != 'Delisted'
-                AND COALESCE(listings.verification_status, 'Active') NOT IN ('Hidden', 'Removed')${locationFilter.whereSql}${extraWhere}
-              ORDER BY COALESCE(listings.is_premium, 0) DESC, listings.created_at DESC, listings.id DESC LIMIT ? OFFSET ?
-            `;
-
-            pageBindParams.push(SEARCH_PAGE_SIZE, sqlOffset);
-            const { results } = await env.DB.prepare(querySql).bind(...pageBindParams).all();
+            const searchRes = await queryD1HardenedSearch(env.DB, queryFilters, {
+              allowCityFallbackOnEmptySuburb: true,
+            });
+            const { results, totalMatching, nextCursor, hasMore, usedCityFallback, fallbackCityName } = searchRes;
 
             if (!results || results.length === 0) {
               if (isPageClick && startOffset > 0) {
@@ -3834,7 +4273,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
                   { id: "CMD_LIST", title: "🏡 Add Listing" }
                 ];
               } else {
-                replyText = `🏡 No active listings are available matching *"${cleanQuery || "your search"}"* right now.\n\nNew properties are added regularly, so please try again some other time.\n\n💡 *You can also:*\n• Try searching a major city or town (e.g. *Harare*, *Bulawayo*, *Victoria Falls*).\n• Tap *Search Again* to pick a category or commercial subtype.\n• Tap *Create a Listing* below to post a property on BunkBy!`;
+                replyText = `🏡 No active listings are available matching *"${displayQuery || "your search"}"* right now.\n\nNew properties are added regularly, so please try again some other time.\n\n💡 *You can also:*\n• Try searching a major city or town (e.g. *Harare*, *Bulawayo*, *Victoria Falls*).\n• Tap *Search Again* to pick a category or commercial subtype.\n• Tap *Create a Listing* below to post a property on BunkBy!`;
                 actionTaken = "SEARCH_NO_RESULTS";
                 buttonsToSend = [
                   { id: "CMD_SEARCH", title: "🔍 Search Again" },
@@ -3847,9 +4286,11 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
 
               const startNum = startOffset + 1;
               const endNum = startOffset + results.length;
-              const labelCtx = paginatedPropertyType ? ` (${paginatedPropertyType})` : "";
-              const locSuffix = cleanQuery && cleanQuery.toLowerCase() !== "all" ? ` in "${cleanQuery}"` : "";
-              const headerMsg = `🏡 *Showing ${startNum}–${endNum} of ${totalMatching}${labelCtx}${locSuffix}:*`;
+              const labelCtx = effectiveProp ? ` (${effectiveProp})` : effectiveCat ? ` (${effectiveCat})` : "";
+              const locSuffix = displayQuery && displayQuery.toLowerCase() !== "all" ? ` in "${displayQuery}"` : "";
+              const headerMsg = usedCityFallback && fallbackCityName
+                ? `🏡 *No exact listings in "${activeFilters.suburb || displayQuery}" — showing ${startNum}–${endNum} of ${totalMatching}${labelCtx} in ${fallbackCityName}:*`
+                : `🏡 *Showing ${startNum}–${endNum} of ${totalMatching}${labelCtx}${locSuffix}:*`;
               outboundQueue.push({ text: headerMsg, itemType: "intro" });
 
               for (let idx = 0; idx < results.length; idx++) {
@@ -3864,11 +4305,12 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
                 });
               }
 
-              const lastRoom: any = results[results.length - 1];
-              const lastIsPremium = Number(lastRoom.is_premium) ? 1 : 0;
               const updatedSeenIds = Array.from(new Set([...seenIds, ...results.map((r: any) => Number(r.id))]));
               const updatedDispatched = isPageClick ? endNum : results.length;
-              const hasMore = results.length === SEARCH_PAGE_SIZE && endNum < totalMatching;
+              const persistedFiltersPayload = {
+                ...activeFilters,
+                rawQuery: displayQuery,
+              };
 
               await env.DB.prepare(`
                 INSERT INTO whatsapp_search_state (
@@ -3889,12 +4331,12 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
               `).bind(
                 phone,
                 searchKey,
-                JSON.stringify({ category: paginatedCategory, propertyType: paginatedPropertyType, query: cleanQuery }),
+                JSON.stringify(persistedFiltersPayload),
                 totalMatching,
                 updatedDispatched,
-                lastIsPremium,
-                String(lastRoom.created_at || ""),
-                Number(lastRoom.id),
+                nextCursor ? nextCursor.tier : 1,
+                nextCursor ? String(nextCursor.created_at || "") : null,
+                nextCursor ? Number(nextCursor.id) : null,
                 JSON.stringify(updatedSeenIds),
                 isPageClick ? (buttonPayload || "") : ""
               ).run();
@@ -3903,23 +4345,23 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
               const remainingCount = Math.max(0, totalMatching - endNum);
               if (hasMore) {
                 navButtons.push({
-                  id: encodePageButtonId(endNum, paginatedCategory || "all", paginatedPropertyType, cleanQuery),
+                  id: encodePageButtonId(updatedDispatched, effectiveCat || "all", effectiveProp, displayQuery),
                   title: "⏩ Next 5 Results"
                 });
                 navButtons.push({ id: "CMD_SEARCH", title: "🔍 New Search" });
                 navButtons.push({ id: "CMD_LIST", title: "🏡 Add Listing" });
               } else {
                 navButtons.push({ id: "CMD_SEARCH", title: "🔍 Search Again" });
-                navButtons.push({ id: "CMD_MY_LISTINGS", title: "📋 My Listings" });
+                navButtons.push({ id: "CMD_REPORT_MENU", title: "🚩 Report Listing" });
                 navButtons.push({ id: "CMD_LIST", title: "🏡 Add Listing" });
               }
 
-              const searchWebUrl = cleanQuery && cleanQuery.toLowerCase() !== "all"
-                ? `https://bunkby.com/?q=${encodeURIComponent(cleanQuery)}`
+              const searchWebUrl = displayQuery && displayQuery.toLowerCase() !== "all"
+                ? `https://bunkby.com/?q=${encodeURIComponent(displayQuery)}`
                 : "https://bunkby.com";
               const footerText = hasMore
-                ? `📄 *Showing ${startNum}–${endNum} of ${totalMatching} matching properties* (${remainingCount} remaining).\nTap *Next 5 Results* below or browse full galleries on:\n🔗 ${searchWebUrl}`
-                : `✅ *End of results (${endNum} of ${totalMatching} shown)${locSuffix}.*\nExplore all areas or view galleries on:\n🔗 ${searchWebUrl}`;
+                ? `📄 *Showing ${startNum}–${endNum} of ${totalMatching} matching properties* (${remainingCount} remaining).\nReply *REPORT [ID]* on any property to flag an issue.\nTap *Next 5 Results* below or browse full galleries on:\n🔗 ${searchWebUrl}`
+                : `✅ *End of results (${endNum} of ${totalMatching} shown)${locSuffix}.*\nTap *Report Listing* or reply *REPORT [ID]* if you spot an issue.\n🔗 ${searchWebUrl}`;
 
               outboundQueue.push({
                 text: footerText,
@@ -3943,7 +4385,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
         `🔍 *Find Accommodation:* Tap *Search Stays* or send a location (e.g. _"cottage in Avondale under $250"_)\n` +
         `🏡 *List a Property:* Tap *Post Property* or send *LIST*\n` +
         `📋 *Account & Analytics:* Tap *My Listings* or send *MY STATS*\n` +
-        `🔐 *Account Recovery:* Send *RESET PIN*\n` +
+        `🔐 *Account Recovery:* Send *RESET PIN* | *LOGOUT* to sign out\n` +
         `❓ *Help:* Send *HELP* or *CANCEL* anytime`;
       actionTaken = "WELCOME_MENU";
       buttonsToSend = [
@@ -3955,10 +4397,22 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
 
     // DISPATCH OUTBOUND MESSAGES VIA META CLOUD API (Supports text, interactive lists, interactive buttons, and real photos)
     const dispatchResults: OutboundDispatchResult[] = [];
+    const confirmedListingCardIds: number[] = [];
 
     if (outboundQueue.length > 0) {
+      const hasListingCards = outboundQueue.some(
+        (item) => item.itemType === "listing_card" && item.listingId
+      );
+      const waVisitorId = hasListingCards
+        ? await deriveWhatsAppVisitorId(
+            phone,
+            env.REPORT_HASH_SECRET || appSecret
+          )
+        : "";
+
       for (let i = 0; i < outboundQueue.length; i++) {
         const item = outboundQueue[i];
+        const isListingCard = item.itemType === "listing_card";
         
         if (i > 0) {
           await new Promise(r => setTimeout(r, item.imageUrl ? 600 : 120));
@@ -4002,6 +4456,40 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
           res = fallbackRes;
         }
         dispatchResults.push(res);
+
+        // Track ONLY actual listing cards (never gallery 'card', intro, or footer) as pending/failed dispatches.
+        // Impressions are recorded later ONLY when Meta sends a verified 'delivered' webhook receipt.
+        const isSimulatedSend = Boolean(res.simulated);
+        const numericLid = isListingCard && item.listingId ? Number(item.listingId) : 0;
+        if (!isSimulatedSend && isListingCard && Number.isInteger(numericLid) && numericLid > 0) {
+          if (res.success) {
+            confirmedListingCardIds.push(numericLid);
+            try {
+              await recordWhatsAppOutboundDispatch(analyticsDb, {
+                listingId: numericLid,
+                recipientPhone: phone,
+                visitorId: waVisitorId,
+                itemType: "listing_card",
+                metaMessageId: res.messageId || null,
+                status: "pending",
+                simulated: false,
+              });
+            } catch (_) {}
+          } else {
+            try {
+              await recordWhatsAppOutboundDispatch(analyticsDb, {
+                listingId: numericLid,
+                recipientPhone: phone,
+                visitorId: waVisitorId,
+                itemType: "listing_card",
+                metaMessageId: null,
+                status: "failed",
+                errorDetail: res.error || null,
+                simulated: false,
+              });
+            } catch (_) {}
+          }
+        }
       }
     } else if (replyText) {
       const res = await sendMetaWhatsAppMessage(phone, replyText, env, buttonsToSend, undefined, listToSend);
@@ -4009,10 +4497,22 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       dispatchResults.push(res);
     }
 
+    // Persist recently dispatched listing IDs for REPORT [ID] eligibility (impressions wait for 'delivered' webhook)
+    if (confirmedListingCardIds.length > 0) {
+      try {
+        const uniqueCardIds = Array.from(new Set(confirmedListingCardIds));
+        await appendConfirmedDispatchedListings(dbAdapter, phone, uniqueCardIds);
+      } catch (_) {}
+    }
+
     const primaryResult = dispatchResults[0] || { success: true };
     const allSuccessful = dispatchResults.every(r => r.success);
+    const safeDiagnosticPreview = redactDiagnosticText(text, {
+      sessionStep: diagnosticSessionStep,
+      isReportInput: diagnosticIsReportInput,
+    }).slice(0, 120);
 
-    // RECORD SANITIZED EVENT TO D1 DIAGNOSTICS TABLE
+    // RECORD SANITIZED & REDACTED EVENT TO D1 DIAGNOSTICS TABLE
     try {
       await env.DB.prepare(`
         INSERT INTO whatsapp_diagnostic_events (
@@ -4022,12 +4522,12 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
         messageId || null,
         sanitizedSender,
         name ? `${name.slice(0, 20)}` : "WhatsApp User",
-        text ? text.slice(0, 60) : "",
+        safeDiagnosticPreview,
         actionTaken,
         dispatchResults.length,
         JSON.stringify(dispatchResults),
         allSuccessful ? "delivered" : "dispatch_failed",
-        dispatchResults.find(r => !r.success)?.error || null
+        [sessionDiagnosticNote, dispatchResults.find(r => !r.success)?.error].filter(Boolean).join(" | ") || null
       ).run();
     } catch (_) {}
 
@@ -4040,6 +4540,11 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     }, 200);
 
   } catch (error: any) {
+    const safeDiagnosticPreview = redactDiagnosticText(text, {
+      sessionStep: diagnosticSessionStep,
+      isReportInput: diagnosticIsReportInput,
+    }).slice(0, 120);
+
     // Record error in diagnostics
     try {
       await env.DB.prepare(`
@@ -4050,7 +4555,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
         messageId || null,
         sanitizedSender,
         name || "User",
-        text ? text.slice(0, 60) : "",
+        safeDiagnosticPreview,
         error.message || String(error)
       ).run();
     } catch (_) {}

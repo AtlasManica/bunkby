@@ -119,6 +119,7 @@ export interface ListingReport {
   reporter_name?: string | null;
   reporter_phone?: string | null;
   status: ReportStatus | string;
+  source?: "website" | "whatsapp" | string;
   created_at?: string;
   reviewed_at?: string | null;
   reviewed_by?: number | null;
