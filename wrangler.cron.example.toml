@@ -1,0 +1,18 @@
+# Example Cloudflare Worker configuration for BunkBy Scheduled Lifecycle Cron.
+# Deploy this Worker alongside your Cloudflare Pages site (bound to the same D1 database)
+# so Day-30 automatic expiry and dispatch retention cleanup run automatically on Cloudflare's schedule.
+#
+# NOTE: Scheduled jobs are NOT active until this Worker is deployed and bound to your D1 DB.
+
+name = "bunkby-lifecycle-cron"
+main = "workers/lifecycle-cron.ts"
+compatibility_date = "2025-01-01"
+
+[triggers]
+# Runs every hour (UTC) to process Day 30 automatic expiries and dispatch cleanup
+crons = ["0 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "bunkby-db"
+database_id = "<REPLACE_WITH_PRODUCTION_D1_DATABASE_ID>"
