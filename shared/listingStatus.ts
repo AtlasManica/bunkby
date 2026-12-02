@@ -11,9 +11,10 @@ import { MarketplaceCategoryKey } from "./seoData";
 
 export const ALLOWED_LISTING_STATUSES = [
   "Active",
-  "Delisted",
+  "Inactive",
   "Rented",
   "Expired",
+  "Delisted",
   "Hidden",
   "Removed",
 ] as const;
@@ -34,6 +35,8 @@ export const ALLOWED_LANDLORD_VERIFICATION_STATUSES = [
 const STATUS_CANONICAL_MAP: Record<string, CanonicalListingStatus> = {
   active: "Active",
   verified: "Active",
+  inactive: "Inactive",
+  paused: "Inactive",
   delisted: "Delisted",
   rented: "Rented",
   expired: "Expired",
@@ -45,10 +48,11 @@ const LANDLORD_ALLOWED_TRANSITIONS: Record<
   CanonicalListingStatus,
   readonly CanonicalListingStatus[]
 > = {
-  Active: ["Delisted", "Rented"],
-  Delisted: ["Active"],
+  Active: ["Inactive", "Delisted", "Rented"],
+  Inactive: ["Active", "Delisted", "Rented"],
+  Delisted: ["Active", "Inactive", "Rented"],
   Rented: [],
-  Expired: [],
+  Expired: ["Rented"],
   Hidden: [],
   Removed: [],
 };
@@ -99,7 +103,7 @@ export function isListingExpiredByDate(
 ): boolean {
   if (!expiryDate) return false;
   const parsed = parseCatalogUtcTimestampMs(expiryDate);
-  return !Number.isNaN(parsed) && parsed < nowMs;
+  return !Number.isNaN(parsed) && parsed <= nowMs;
 }
 
 export function resolveListingCategory(input: {
@@ -142,6 +146,7 @@ export function validateListingStatusTransition(params: {
   currentStatus: unknown;
   nextStatus: unknown;
   expiryDate?: unknown;
+  remainingActiveMs?: unknown;
   isAdmin: boolean;
   nowMs?: number;
 }): {
@@ -150,7 +155,14 @@ export function validateListingStatusTransition(params: {
   statusCode?: number;
   error?: string;
 } {
-  const { currentStatus, nextStatus, expiryDate, isAdmin, nowMs = Date.now() } = params;
+  const {
+    currentStatus,
+    nextStatus,
+    expiryDate,
+    remainingActiveMs,
+    isAdmin,
+    nowMs = Date.now(),
+  } = params;
   const rawNext = String(nextStatus ?? "").trim();
   const rawNextLower = rawNext.toLowerCase();
 
@@ -218,12 +230,25 @@ export function validateListingStatusTransition(params: {
     };
   }
 
-  if (normalizedNext === "Active" && isListingExpiredByDate(expiryDate, nowMs)) {
-    return {
-      allowed: false,
-      statusCode: 403,
-      error: "Forbidden: Expired listings cannot be reactivated through status toggles.",
-    };
+  if (normalizedNext === "Active") {
+    if (isListingExpiredByDate(expiryDate, nowMs)) {
+      return {
+        allowed: false,
+        statusCode: 403,
+        error: "Forbidden: Expired listings cannot be reactivated directly. Please renew the listing instead.",
+      };
+    }
+    if (
+      remainingActiveMs !== undefined &&
+      remainingActiveMs !== null &&
+      Number(remainingActiveMs) <= 0
+    ) {
+      return {
+        allowed: false,
+        statusCode: 403,
+        error: "Forbidden: This listing has no remaining public listing time. Please renew it for a new 30-day period.",
+      };
+    }
   }
 
   return { allowed: true, normalizedNext };
@@ -232,6 +257,7 @@ export function validateListingStatusTransition(params: {
 export function resolveToggleStatusTarget(params: {
   currentStatus: unknown;
   expiryDate?: unknown;
+  remainingActiveMs?: unknown;
   isAdmin: boolean;
   nowMs?: number;
 }): {
@@ -240,7 +266,13 @@ export function resolveToggleStatusTarget(params: {
   statusCode?: number;
   error?: string;
 } {
-  const { currentStatus, expiryDate, isAdmin, nowMs = Date.now() } = params;
+  const {
+    currentStatus,
+    expiryDate,
+    remainingActiveMs,
+    isAdmin,
+    nowMs = Date.now(),
+  } = params;
   const normalizedCurrent = canonicalizeListingStatus(currentStatus, "Active") || "Active";
 
   if (!isAdmin && isModerationLockedStatus(normalizedCurrent)) {
@@ -252,15 +284,27 @@ export function resolveToggleStatusTarget(params: {
   }
 
   if (normalizedCurrent === "Active") {
-    return { allowed: true, nextStatus: "Delisted" };
+    return { allowed: true, nextStatus: "Inactive" };
   }
 
-  if (normalizedCurrent === "Delisted") {
+  if (normalizedCurrent === "Inactive" || normalizedCurrent === "Delisted") {
     if (!isAdmin && isListingExpiredByDate(expiryDate, nowMs)) {
       return {
         allowed: false,
         statusCode: 403,
-        error: "Forbidden: Expired listings cannot be reactivated via toggle-status.",
+        error: "Forbidden: Expired listings cannot be reactivated via toggle-status. Please renew the listing instead.",
+      };
+    }
+    if (
+      !isAdmin &&
+      remainingActiveMs !== undefined &&
+      remainingActiveMs !== null &&
+      Number(remainingActiveMs) <= 0
+    ) {
+      return {
+        allowed: false,
+        statusCode: 403,
+        error: "Forbidden: No remaining active listing time left. Please renew this listing.",
       };
     }
     return { allowed: true, nextStatus: "Active" };

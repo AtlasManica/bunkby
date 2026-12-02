@@ -19,6 +19,7 @@ export type ListingCategory = "residential" | "hospitality" | "commercial" | "st
 export type ListingStatus =
   | "Active"
   | "verified"
+  | "Inactive"
   | "Rented"
   | "Unavailable"
   | "Expired"
@@ -85,7 +86,8 @@ export interface RoomListing {
   landlordName: string;
   landlord_id?: number | string;
   isVerifiedLandlord: boolean;
-  status: ListingStatus | string; // Active | verified | Rented | Unavailable | Expired | Delisted | Hidden | Removed
+  status: ListingStatus | string; // Active | verified | Inactive | Rented | Unavailable | Expired | Delisted | Hidden | Removed
+  verification_status?: string;
   images: string[]; // paths or base64
   image_url?: string;
   createdAt: string;
@@ -94,7 +96,26 @@ export interface RoomListing {
   viewsCount?: number; // Recorded property detail views
   isPremium?: boolean;
   listingTier?: "free" | "paid";
-  expiryDate?: string;
+  expiryDate?: string | null;
+  publishedAt?: string | null;
+  pausedAt?: string | null;
+  lastReactivatedAt?: string | null;
+  lastRenewedAt?: string | null;
+  expiredAt?: string | null;
+  remainingActiveMs?: number;
+  daysLeft?: number;
+  elapsedDays?: number;
+  isExpired?: boolean;
+  isPaused?: boolean;
+  isExpiringSoon?: boolean;
+  renewalCount?: number;
+  renewalHistory?: Array<{
+    renewedAt: string;
+    previousStatus: string;
+    previousExpiryDate: string | null;
+    newExpiryDate: string;
+    confirmedAvailableAt: string;
+  }>;
   verificationStatus?: "verified" | "pending" | "unverified" | string;
   checkInTime?: string;
   rating?: number;

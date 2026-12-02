@@ -34,14 +34,25 @@ import {
 } from "./shared/listingSearch";
 import {
   ALLOWED_LANDLORD_VERIFICATION_STATUSES,
+  canonicalizeListingStatus,
   isModerationLockedStatus,
   resolveListingCategory,
   resolveToggleStatusTarget,
   validateListingStatusTransition,
 } from "./shared/listingStatus";
+import {
+  computeInitialListingLifecycle,
+  computeListingLifecycleSnapshot,
+  deactivateListingLifecycle,
+  ownsListingRecord,
+  reactivateListingLifecycle,
+  renewListingLifecycle,
+  runListingLifecycleSweep,
+} from "./shared/listingLifecycle";
 import { injectSeoIntoHtml, isCrawlerUserAgent } from "./shared/seoHtml";
 import {
   AnalyticsDbAdapter,
+  cleanupExpiredWhatsAppDispatches,
   getLandlordAnalytics,
   getPublicListingViewCounts,
   normalizeListingIdParam,
@@ -185,6 +196,24 @@ function initDatabase() {
     if (!existingColumns.includes("reports_count")) {
       instance.exec("ALTER TABLE listings ADD COLUMN reports_count INTEGER DEFAULT 0");
     }
+    const lifecycleAdditions: Array<[string, string]> = [
+      ["published_at", "TEXT"],
+      ["remaining_active_ms", "INTEGER"],
+      ["paused_at", "TEXT"],
+      ["last_reactivated_at", "TEXT"],
+      ["last_renewed_at", "TEXT"],
+      ["renewal_count", "INTEGER DEFAULT 0"],
+      ["renewal_history", "TEXT"],
+      ["expired_at", "TEXT"],
+    ];
+    for (const [col, def] of lifecycleAdditions) {
+      if (!existingColumns.includes(col)) {
+        instance.exec(`ALTER TABLE listings ADD COLUMN ${col} ${def}`);
+      }
+    }
+    instance.exec(
+      "CREATE INDEX IF NOT EXISTS idx_listings_status_expiry ON listings(verification_status, expiry_date)"
+    );
 
     const landlordColumns = (instance.prepare("PRAGMA table_info(landlords)").all() as any[]).map(c => c.name);
     if (!landlordColumns.includes("account_pin")) {
@@ -892,6 +921,115 @@ app.post("/api/landlords/logout", async (req, res) => {
   res.json({ success: true, message: "Logged out successfully" });
 });
 
+app.get("/api/landlords/listings", async (req, res) => {
+  try {
+    const requester = await getAuthenticatedLandlord(req);
+    if (!requester) {
+      return res.status(401).json({
+        error: "Unauthorized: Valid landlord authentication token is required.",
+      });
+    }
+
+    const candidates = Array.from(
+      new Set([requester.id, ...getLandlordPhoneIdCandidates(String(requester.id))])
+    );
+    const placeholders = candidates.map(() => "?").join(", ");
+
+    const rows = db.prepare(`
+      SELECT
+        listings.*,
+        landlords.full_name as landlordName,
+        landlords.verification_status as landlordVerificationStatus
+      FROM listings
+      LEFT JOIN landlords ON listings.landlord_id = landlords.id
+      WHERE listings.landlord_id IN (${placeholders})
+      ORDER BY listings.created_at DESC, listings.id DESC
+    `).all(...candidates) as any[];
+
+    const listingIds = rows
+      .map((r) => Number(r.id))
+      .filter((id) => Number.isInteger(id) && id > 0);
+    const viewCounts = await getPublicListingViewCounts(
+      createSqliteAnalyticsAdapter(db),
+      listingIds
+    );
+    const nowMs = Date.now();
+
+    const listings = rows
+      .map((row: any) => {
+        const { reports_count: _privateReportsCount, ...safeRow } = row;
+        const lifecycle = computeListingLifecycleSnapshot(row, nowMs);
+        const canonicalStatus =
+          canonicalizeListingStatus(row.verification_status, "Active") || "Active";
+        return {
+          ...safeRow,
+          category: resolveListingCategory({
+            category: row.category,
+            propertyType: row.property_type,
+            tenantType: row.tenant_type,
+          }),
+          businessName: row.business_name || null,
+          frequency: row.rent_cycle,
+          propertyType: row.property_type,
+          tenantType: row.tenant_type,
+          amenities:
+            typeof row.amenities === "string"
+              ? (() => {
+                  try {
+                    return JSON.parse(row.amenities || "[]");
+                  } catch {
+                    return [];
+                  }
+                })()
+              : row.amenities || [],
+          contactMethod: row.contact_method,
+          phone: row.contact_phone,
+          isVerifiedLandlord: Boolean(
+            row.landlordVerificationStatus === "verified" ||
+              row.landlordVerificationStatus === "approved"
+          ),
+          images: (() => {
+            if (!row.image_url) return [];
+            const str = String(row.image_url).trim();
+            if (str.startsWith("[")) {
+              try {
+                const arr = JSON.parse(str);
+                if (Array.isArray(arr)) return arr;
+              } catch (_) {}
+            }
+            return [str];
+          })(),
+          status: canonicalStatus,
+          verification_status: canonicalStatus,
+          createdAt: row.created_at,
+          leadsCount: Number(row.leads_count || 0),
+          viewsCount: viewCounts[String(row.id)] || 0,
+          isPremium: Boolean(row.is_premium),
+          listingTier: row.listing_tier || "free",
+          expiryDate: lifecycle.expiryDate,
+          publishedAt: lifecycle.publishedAt,
+          pausedAt: lifecycle.pausedAt,
+          lastReactivatedAt: lifecycle.lastReactivatedAt,
+          lastRenewedAt: lifecycle.lastRenewedAt,
+          expiredAt: lifecycle.expiredAt,
+          remainingActiveMs: lifecycle.remainingActiveMs,
+          daysLeft: lifecycle.daysLeft,
+          elapsedDays: lifecycle.elapsedDays,
+          isExpired: lifecycle.isExpired,
+          isPaused: lifecycle.isPaused,
+          isExpiringSoon: lifecycle.isExpiringSoon,
+          renewalCount: lifecycle.renewalCount,
+          renewalHistory: lifecycle.renewalHistory,
+        };
+      })
+      .sort(compareListingsNewest);
+
+    res.json({ listings });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get("/api/listings", async (req, res) => {
   try {
     const rawRows = db.prepare(`
@@ -1052,19 +1190,20 @@ app.post("/api/listings", async (req, res) => {
   });
   const resolvedBusinessName = business_name || businessName || null;
 
-  // Server-controlled ownership, status, and free-listing defaults:
+  // Server-controlled ownership, status, free-listing defaults, and 30-day public clock:
   // never trust client-supplied landlord_id, verification_status, is_premium, listing_tier, or expiry_date.
+  const initialLifecycle = computeInitialListingLifecycle();
   const ownerLandlordId = requester.id;
-  const initialVerificationStatus = "Active";
+  const initialVerificationStatus = initialLifecycle.verificationStatus;
   const resolvedIsPremium = 0;
   const resolvedTier = "free";
-  const resolvedExpiry = null;
+  const resolvedExpiry = initialLifecycle.expiryDate;
 
   try {
     const stmt = db.prepare(`
       INSERT INTO listings 
-      (title, suburb, price, landlord_id, verification_status, image_url, landmark, city, deposit, property_type, tenant_type, rent_cycle, contact_method, contact_phone, amenities, category, business_name, is_premium, listing_tier, expiry_date, is_sample)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+      (title, suburb, price, landlord_id, verification_status, image_url, landmark, city, deposit, property_type, tenant_type, rent_cycle, contact_method, contact_phone, amenities, category, business_name, is_premium, listing_tier, expiry_date, published_at, remaining_active_ms, is_sample)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
     `);
 
     const result = stmt.run(
@@ -1087,7 +1226,9 @@ app.post("/api/listings", async (req, res) => {
       resolvedBusinessName,
       resolvedIsPremium,
       resolvedTier,
-      resolvedExpiry
+      resolvedExpiry,
+      initialLifecycle.publishedAt,
+      initialLifecycle.remainingActiveMs
     );
 
     res.status(201).json({
@@ -1097,6 +1238,10 @@ app.post("/api/listings", async (req, res) => {
       status: initialVerificationStatus,
       isPremium: false,
       listingTier: resolvedTier,
+      publishedAt: initialLifecycle.publishedAt,
+      expiryDate: resolvedExpiry,
+      remainingActiveMs: initialLifecycle.remainingActiveMs,
+      daysLeft: 30,
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -1909,11 +2054,7 @@ app.post("/api/rooms/:id/set-status", async (req, res) => {
     if (!requester) {
       return res.status(401).json({ error: "Unauthorized: Valid landlord authentication token is required." });
     }
-    const ownsListing =
-      existingListing.landlord_id !== null &&
-      existingListing.landlord_id !== undefined &&
-      Number(requester.id) === Number(existingListing.landlord_id);
-    if (!ownsListing && !requester.isAdmin) {
+    if (!ownsListingRecord(existingListing, requester.id) && !requester.isAdmin) {
       return res.status(403).json({ error: "Forbidden: You do not have permission to change this listing status." });
     }
 
@@ -1921,6 +2062,7 @@ app.post("/api/rooms/:id/set-status", async (req, res) => {
       currentStatus: existingListing.verification_status,
       nextStatus: status,
       expiryDate: existingListing.expiry_date,
+      remainingActiveMs: existingListing.remaining_active_ms,
       isAdmin: requester.isAdmin,
     });
     if (!transition.allowed || !transition.normalizedNext) {
@@ -1929,11 +2071,179 @@ app.post("/api/rooms/:id/set-status", async (req, res) => {
       });
     }
 
+    const dbAdapter = createSqliteAnalyticsAdapter(db);
+    if (
+      transition.normalizedNext === "Inactive" ||
+      transition.normalizedNext === "Rented" ||
+      transition.normalizedNext === "Delisted"
+    ) {
+      const decRes = await deactivateListingLifecycle(dbAdapter, {
+        listingId: req.params.id,
+        requesterId: requester.id,
+        isAdmin: requester.isAdmin,
+        targetStatus: transition.normalizedNext,
+      });
+      if (!decRes.ok) return res.status(decRes.statusCode).json({ error: decRes.error });
+      return res.json({ success: true, status: decRes.status, lifecycle: decRes.lifecycle });
+    }
+
+    if (transition.normalizedNext === "Active" && !requester.isAdmin) {
+      const reactRes = await reactivateListingLifecycle(dbAdapter, {
+        listingId: req.params.id,
+        requesterId: requester.id,
+        isAdmin: false,
+        confirmAvailability: req.body?.confirmAvailability ?? req.body?.confirm_availability ?? true,
+      });
+      if (!reactRes.ok) return res.status(reactRes.statusCode).json({ error: reactRes.error });
+      return res.json({ success: true, status: reactRes.status, lifecycle: reactRes.lifecycle });
+    }
+
     db.prepare("UPDATE listings SET verification_status = ? WHERE id = ?").run(
       transition.normalizedNext,
       req.params.id
     );
     res.json({ success: true, status: transition.normalizedNext });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/rooms/:id/deactivate", async (req, res) => {
+  try {
+    const requester = await getAuthenticatedLandlord(req);
+    if (!requester) {
+      return res.status(401).json({ error: "Unauthorized: Valid landlord authentication token is required." });
+    }
+    const rawReason = String(req.body?.targetStatus || req.body?.status || req.body?.reason || "")
+      .trim()
+      .toLowerCase();
+    const targetStatus: "Inactive" | "Rented" | "Delisted" =
+      rawReason === "rented"
+        ? "Rented"
+        : rawReason === "delisted"
+        ? "Delisted"
+        : "Inactive";
+    const result = await deactivateListingLifecycle(createSqliteAnalyticsAdapter(db), {
+      listingId: req.params.id,
+      requesterId: requester.id,
+      isAdmin: requester.isAdmin,
+      targetStatus,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error });
+    }
+    res.json({
+      success: true,
+      id: result.listingId,
+      status: result.status,
+      lifecycle: result.lifecycle,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/rooms/:id/reactivate", async (req, res) => {
+  try {
+    const requester = await getAuthenticatedLandlord(req);
+    if (!requester) {
+      return res.status(401).json({ error: "Unauthorized: Valid landlord authentication token is required." });
+    }
+    const confirmAvailability = Boolean(
+      req.body?.confirmAvailability ?? req.body?.confirm_availability ?? req.body?.confirmed
+    );
+    const result = await reactivateListingLifecycle(createSqliteAnalyticsAdapter(db), {
+      listingId: req.params.id,
+      requesterId: requester.id,
+      isAdmin: requester.isAdmin,
+      confirmAvailability,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error });
+    }
+    res.json({
+      success: true,
+      id: result.listingId,
+      status: result.status,
+      lifecycle: result.lifecycle,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/rooms/:id/renew", async (req, res) => {
+  try {
+    const requester = await getAuthenticatedLandlord(req);
+    if (!requester) {
+      return res.status(401).json({ error: "Unauthorized: Valid landlord authentication token is required." });
+    }
+    const body = req.body || {};
+    const confirmAvailability = Boolean(
+      body.confirmAvailability ?? body.confirm_availability
+    );
+    const confirmDetails = Boolean(body.confirmDetails ?? body.confirm_details);
+    const updates: any = {};
+    if (body.title !== undefined) updates.title = body.title;
+    if (body.suburb !== undefined) updates.suburb = body.suburb;
+    if (body.city !== undefined) updates.city = body.city;
+    if (body.price !== undefined) updates.price = body.price;
+    if (body.deposit !== undefined) updates.deposit = body.deposit;
+    if (body.rent_cycle !== undefined || body.frequency !== undefined) {
+      updates.rent_cycle = body.rent_cycle ?? body.frequency;
+    }
+    if (body.contact_phone !== undefined || body.phone !== undefined) {
+      updates.contact_phone = body.contact_phone ?? body.phone;
+    }
+    if (body.landmark !== undefined) updates.landmark = body.landmark;
+    if (body.amenities !== undefined) updates.amenities = body.amenities;
+
+    const result = await renewListingLifecycle(createSqliteAnalyticsAdapter(db), {
+      listingId: req.params.id,
+      requesterId: requester.id,
+      isAdmin: requester.isAdmin,
+      confirmAvailability,
+      confirmDetails,
+      updates: Object.keys(updates).length > 0 ? updates : undefined,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error });
+    }
+    res.json({
+      success: true,
+      id: result.listingId,
+      status: result.status,
+      lifecycle: result.lifecycle,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/lifecycle/sweep", async (req, res) => {
+  try {
+    const cronHeader = String(req.headers["x-cron-secret"] || "");
+    const cronSecret = String(process.env.CRON_SECRET || "").trim();
+    const isCronAuthorized =
+      Boolean(cronSecret) &&
+      Boolean(cronHeader) &&
+      cronHeader.length === cronSecret.length &&
+      crypto.timingSafeEqual(Buffer.from(cronSecret), Buffer.from(cronHeader));
+
+    if (!isCronAuthorized) {
+      const requester = await getAuthenticatedLandlord(req);
+      if (!requester || !requester.isAdmin) {
+        return res.status(403).json({
+          error: "Forbidden: Administrator or valid cron secret authorization required.",
+        });
+      }
+    }
+
+    const dbAdapter = createSqliteAnalyticsAdapter(db);
+    const analyticsDb = createSqliteAnalyticsAdapter(db);
+    const summary = await runListingLifecycleSweep(dbAdapter);
+    const dispatchCleanup = await cleanupExpiredWhatsAppDispatches(analyticsDb);
+    res.json({ success: true, lifecycleSweep: summary, dispatchCleanup });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -1995,23 +2305,48 @@ app.post("/api/rooms/:id/toggle-status", async (req, res) => {
     if (!requester) {
       return res.status(401).json({ error: "Unauthorized: Valid landlord authentication token is required." });
     }
-    const ownsListing =
-      listing.landlord_id !== null &&
-      listing.landlord_id !== undefined &&
-      Number(requester.id) === Number(listing.landlord_id);
-    if (!ownsListing && !requester.isAdmin) {
+    if (!ownsListingRecord(listing, requester.id) && !requester.isAdmin) {
       return res.status(403).json({ error: "Forbidden: You do not have permission to modify this listing." });
     }
 
     const transition = resolveToggleStatusTarget({
       currentStatus: listing.verification_status,
       expiryDate: listing.expiry_date,
+      remainingActiveMs: listing.remaining_active_ms,
       isAdmin: requester.isAdmin,
     });
     if (!transition.allowed || !transition.nextStatus) {
       return res.status(transition.statusCode || 403).json({
         error: transition.error || "Status transition not permitted.",
       });
+    }
+
+    const dbAdapter = createSqliteAnalyticsAdapter(db);
+    if (transition.nextStatus === "Inactive") {
+      const decRes = await deactivateListingLifecycle(dbAdapter, {
+        listingId: req.params.id,
+        requesterId: requester.id,
+        isAdmin: requester.isAdmin,
+        targetStatus: "Inactive",
+      });
+      if (!decRes.ok) return res.status(decRes.statusCode).json({ error: decRes.error });
+      return res.json({ success: true, status: decRes.status, lifecycle: decRes.lifecycle });
+    }
+
+    if (transition.nextStatus === "Active" && !requester.isAdmin) {
+      const curLower = String(listing.verification_status || "").toLowerCase().trim();
+      const confirmed =
+        req.body?.confirmAvailability !== undefined || req.body?.confirm_availability !== undefined
+          ? Boolean(req.body?.confirmAvailability ?? req.body?.confirm_availability)
+          : curLower === "delisted";
+      const reactRes = await reactivateListingLifecycle(dbAdapter, {
+        listingId: req.params.id,
+        requesterId: requester.id,
+        isAdmin: false,
+        confirmAvailability: confirmed,
+      });
+      if (!reactRes.ok) return res.status(reactRes.statusCode).json({ error: reactRes.error });
+      return res.json({ success: true, status: reactRes.status, lifecycle: reactRes.lifecycle });
     }
 
     db.prepare("UPDATE listings SET verification_status = ? WHERE id = ?").run(
@@ -2794,6 +3129,18 @@ async function startServer() {
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`BunkBy server running on http://localhost:${PORT}`);
+    // Run a non-blocking 30-day lifecycle expiry check shortly after Express startup and hourly thereafter
+    const runScheduledExpressSweep = async () => {
+      try {
+        await runListingLifecycleSweep(createSqliteAnalyticsAdapter(db));
+      } catch (err) {
+        console.error("[Lifecycle Sweep Error]", err);
+      }
+    };
+    const startupTimer = setTimeout(runScheduledExpressSweep, 15_000);
+    if (typeof startupTimer.unref === "function") startupTimer.unref();
+    const hourlyInterval = setInterval(runScheduledExpressSweep, 60 * 60 * 1000);
+    if (typeof hourlyInterval.unref === "function") hourlyInterval.unref();
   });
 }
 

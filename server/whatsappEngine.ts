@@ -7,7 +7,6 @@ import {
   AnalyticsDbAdapter,
   deriveWhatsAppVisitorId,
   ensureWhatsAppOutboundDispatchesTable,
-  formatWhatsAppPortfolioReport,
   formatWhatsAppPropertyReport,
   getLandlordAnalytics,
   getPublicListingViewCounts,
@@ -40,7 +39,19 @@ import {
   ensureListingReportsSourceColumn,
   submitWhatsAppListingReport,
 } from "../shared/whatsappReports";
-import { detectWhatsAppSearchIntent } from "../shared/listingSearch";
+import {
+  detectWhatsAppSearchIntent,
+  isPublicListingEligible,
+  publicActiveListingSqlWhere,
+} from "../shared/listingSearch";
+import {
+  computeInitialListingLifecycle,
+  computeListingLifecycleSnapshot,
+  deactivateListingLifecycle,
+  ensureListingLifecycleColumns,
+  reactivateListingLifecycle,
+  renewListingLifecycle,
+} from "../shared/listingLifecycle";
 import {
   SEARCH_PAGE_SIZE,
   parseIncomingWhatsAppWebhook,
@@ -245,13 +256,7 @@ async function processWhatsAppMessageInternal(
 
   const resolvedConfig = resolveSessionSealingConfig({
     sessionSealingSecret: options?.sealingSecret || process.env.SESSION_SEALING_SECRET,
-    previousSealingSecrets: [
-      ...(options?.fallbackSealingSecrets || []),
-      ...String(process.env.SESSION_SEALING_PREVIOUS_SECRETS || "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-    ],
+    previousSealingSecrets: options?.fallbackSealingSecrets,
     reportHashSecret: options?.reportHashSecret || process.env.REPORT_HASH_SECRET,
     whatsappAppSecret: process.env.WHATSAPP_APP_SECRET,
     metaAppSecret: process.env.META_APP_SECRET,
@@ -465,7 +470,7 @@ async function processWhatsAppMessageInternal(
     }
     const logoutMsg =
       `🔓 *You have been logged out of your BunkBy landlord session on WhatsApp.*\n\n` +
-      `You can continue searching stays anytime. Send *LIST*, *MY LISTINGS*, or *MY STATS* whenever you want to sign back in with your PIN.`;
+      `You can continue searching stays anytime. Send *LIST* or *MY LISTINGS* whenever you want to sign back in with your PIN.`;
     queuePayload(
       createButtonMessage(phone, logoutMsg, [
         { id: "CMD_SEARCH_MENU", title: "🔍 Search Stays" },
@@ -557,7 +562,7 @@ async function processWhatsAppMessageInternal(
       `🌍 *What would you like to do today?*\n` +
       `🔍 *Find Accommodation:* Tap *Search Stays* or send a location (e.g. _"cottage in Avondale under $250"_)\n` +
       `🏡 *List a Property:* Tap *Post a Listing* or send *LIST*\n` +
-      `📋 *Account & Analytics:* Tap *My Listings* or send *MY STATS*\n` +
+      `📋 *My Properties:* Tap *My Listings* to manage listings & stats\n` +
       `🔐 *Account Recovery:* Send *RESET PIN* | *LOGOUT* to sign out\n` +
       `❓ *Help:* Send *HELP* or *CANCEL* anytime` +
       activeSessionNotice;
@@ -1093,99 +1098,68 @@ async function processWhatsAppMessageInternal(
   ): Promise<BotProcessResult> => {
     if (analyticsCmd.kind === "PROPERTY_HELP") {
       const helpMsg =
-        `📊 *BunkBy Property Analytics*\n\n` +
-        `To view analytics for a specific listing, reply:\n` +
+        `📊 *BunkBy Property Report*\n\n` +
+        `To view all-time stats for a property, reply:\n` +
         `• *PROPERTY STATS [ID]* (e.g. *PROPERTY STATS 12*)\n\n` +
-        `Or check your overall performance:\n` +
-        `• *MY STATS*\n` +
-        `• *TODAY STATS*\n` +
-        `• *WEEKLY REPORT*\n` +
-        `• *MONTHLY REPORT*`;
+        `Reply *MY LISTINGS* to see your properties and their IDs.`;
       queuePayload(
         createButtonMessage(phone, helpMsg, [
-          { id: "CMD_MY_STATS", title: "📊 My Stats" },
           { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+          { id: "CMD_START_LISTING", title: "🏡 Post Property" },
         ])
       );
       await dispatchAll();
       return { phone, action: "ANALYTICS_HELP", replyText: helpMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
     }
 
-    if (analyticsCmd.kind === "PROPERTY") {
-      const result = await getLandlordAnalytics(sharedDb, {
-        requesterId,
-        isAdmin,
-        filterListingId: analyticsCmd.listingId,
-      });
+    const result = await getLandlordAnalytics(sharedDb, {
+      requesterId,
+      isAdmin,
+      filterListingId: analyticsCmd.listingId,
+    });
 
-      if (result.notFound) {
-        const notFoundMsg = `⚠️ Property #${analyticsCmd.listingId} was not found.\n\nReply *MY LISTINGS* to view your properties and their IDs.`;
-        queuePayload(
-          createButtonMessage(phone, notFoundMsg, [
-            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
-            { id: "CMD_MY_STATS", title: "📊 My Stats" },
-          ])
-        );
-        await dispatchAll();
-        return { phone, action: "ANALYTICS_NOT_FOUND", replyText: notFoundMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
-      }
-
-      if (result.forbidden || result.properties.length === 0) {
-        const forbiddenMsg =
-          `⛔ *Access Denied*\n\n` +
-          `You can only view analytics for properties owned by your BunkBy landlord account.\n\n` +
-          `Reply *MY STATS* or *MY LISTINGS* to check your own properties.`;
-        queuePayload(
-          createButtonMessage(phone, forbiddenMsg, [
-            { id: "CMD_MY_STATS", title: "📊 My Stats" },
-            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
-          ])
-        );
-        await dispatchAll();
-        return { phone, action: "ANALYTICS_FORBIDDEN", replyText: forbiddenMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
-      }
-
-      const reportMsg = formatWhatsAppPropertyReport(result.properties[0], "ALL");
+    if (result.notFound) {
+      const notFoundMsg = `⚠️ Property #${analyticsCmd.listingId} was not found.\n\nReply *MY LISTINGS* to view your properties and their IDs.`;
       queuePayload(
-        createButtonMessage(phone, reportMsg, [
-          { id: "CMD_MY_STATS", title: "📊 Portfolio Stats" },
+        createButtonMessage(phone, notFoundMsg, [
           { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
         ])
       );
       await dispatchAll();
-      return { phone, action: "ANALYTICS_PROPERTY_REPORT", replyText: reportMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      return { phone, action: "ANALYTICS_NOT_FOUND", replyText: notFoundMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
     }
 
-    const focus =
-      analyticsCmd.kind === "TODAY"
-        ? "TODAY"
-        : analyticsCmd.kind === "WEEKLY"
-        ? "WEEKLY"
-        : analyticsCmd.kind === "MONTHLY"
-        ? "MONTHLY"
-        : "ALL";
-    const result = await getLandlordAnalytics(sharedDb, {
-      requesterId,
-      isAdmin,
-    });
-    const reportMsg = formatWhatsAppPortfolioReport(result, focus);
+    if (result.forbidden || result.properties.length === 0) {
+      const forbiddenMsg =
+        `⛔ *Access Denied*\n\n` +
+        `You can only view analytics for properties owned by your BunkBy landlord account.\n\n` +
+        `Reply *MY LISTINGS* to check your own properties.`;
+      queuePayload(
+        createButtonMessage(phone, forbiddenMsg, [
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+        ])
+      );
+      await dispatchAll();
+      return { phone, action: "ANALYTICS_FORBIDDEN", replyText: forbiddenMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    const reportMsg = formatWhatsAppPropertyReport(result.properties[0]);
     queuePayload(
       createButtonMessage(phone, reportMsg, [
-        { id: "CMD_TODAY_STATS", title: "📅 Today Stats" },
-        { id: "CMD_WEEKLY_REPORT", title: "📈 Weekly Report" },
         { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
       ])
     );
     await dispatchAll();
-    return { phone, action: `ANALYTICS_${focus}_REPORT`, replyText: reportMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    return { phone, action: "ANALYTICS_PROPERTY_REPORT", replyText: reportMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
   };
 
-  // Helper: Execute MY LISTINGS / DELETE for authenticated landlord
+  // Helper: Execute MY LISTINGS / DEACTIVATE / REACTIVATE / RENEW / RENTED / DELETE for authenticated landlord
   const runMyListingsCommand = async (
     landlordId: number,
     cmdText: string,
     cmdPayload?: string
   ): Promise<BotProcessResult> => {
+    await ensureListingLifecycleColumns(sharedDb);
     const cmdLower = cmdText.toLowerCase().trim();
     const candidates = Array.from(
       new Set([landlordId, ...getLandlordPhoneIdCandidates(phone)])
@@ -1193,6 +1167,335 @@ async function processWhatsAppMessageInternal(
     const idPlaceholders = candidates.map(() => "?").join(", ");
     const last9 = phone.replace(/\D/g, "").slice(-9);
 
+    const findOwnedListing = async (targetId: number) => {
+      return db.prepare(`
+        SELECT * FROM listings
+        WHERE id = ?
+          AND (
+            landlord_id IN (${idPlaceholders}) OR
+            (landlord_id IS NULL AND (contact_phone = ? OR contact_phone LIKE ?))
+          )
+      `).get(targetId, ...candidates, phone, `%${last9}%`) as any;
+    };
+
+    const resolveEffectiveRequesterId = (listing: any): number => {
+      if (listing?.landlord_id !== null && listing?.landlord_id !== undefined) {
+        const lid = Number(listing.landlord_id);
+        if (candidates.includes(lid)) return lid;
+      }
+      return landlordId;
+    };
+
+    // 0. Select a specific property from Interactive List (button-first management card)
+    const managePropMatch = cmdPayload?.match(/^CMD_MANAGE_PROP_(\d+)$/);
+    if (managePropMatch) {
+      const targetId = Number(managePropMatch[1]);
+      const item = await findOwnedListing(targetId);
+      if (!item) {
+        const notFoundMsg = `⚠️ Listing #${targetId} was not found under your landlord account.`;
+        queuePayload(
+          createButtonMessage(phone, notFoundMsg, [
+            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+          ])
+        );
+        await dispatchAll();
+        return { phone, action: "MY_LISTINGS_PROP_NOT_FOUND", replyText: notFoundMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+
+      const snap = computeListingLifecycleSnapshot(item);
+      const viewCounts = await getPublicListingViewCounts(sharedDb, [targetId]);
+      const views = viewCounts[String(targetId)] || 0;
+      const isModLocked = snap.status === "Hidden" || snap.status === "Removed";
+      const statusLabel = isModLocked
+        ? "Removed by Moderation"
+        : snap.status === "Active"
+          ? `Active (${snap.daysLeft}d left)`
+          : snap.status === "Rented"
+            ? "Delisted (Marked Rented)"
+            : "Delisted (30-day cycle ended)";
+
+      const cardMsg =
+        `🏡 *#${item.id}: ${item.title}*\n` +
+        `• *Status:* ${statusLabel}\n` +
+        `• *Location:* ${item.suburb}${item.city ? `, ${item.city}` : ""}\n` +
+        `• *Rate:* $${item.price}/${item.rent_cycle || "Month"}\n` +
+        `• *All-Time Views:* ${views}`;
+
+      const cardButtons = isModLocked
+        ? [
+            { id: `CMD_PROPERTY_STATS_${targetId}`, title: "📊 Property Stats" },
+            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+          ]
+        : snap.status === "Active"
+          ? [
+              { id: `CMD_RENTED_${targetId}`, title: "🏠 Mark Rented" },
+              { id: `CMD_PROPERTY_STATS_${targetId}`, title: "📊 Property Stats" },
+              { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+            ]
+          : snap.status === "Rented"
+            ? [
+                { id: `CMD_RENEW_${targetId}`, title: "🔄 Relist 30 Days" },
+                { id: `CMD_PROPERTY_STATS_${targetId}`, title: "📊 Property Stats" },
+                { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+              ]
+            : [
+                { id: `CMD_RENEW_${targetId}`, title: "🔄 Relist 30 Days" },
+                { id: `CMD_RENTED_${targetId}`, title: "🏠 Mark Rented" },
+                { id: `CMD_PROPERTY_STATS_${targetId}`, title: "📊 Property Stats" },
+              ];
+
+      queuePayload(createButtonMessage(phone, cardMsg, cardButtons));
+      await dispatchAll();
+      return { phone, action: "MY_LISTINGS_PROPERTY_CARD", replyText: cardMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    // 1. Legacy Deactivate / Pause (kept for backward compatibility)
+    const deactivatePayloadMatch = cmdPayload?.match(/^CMD_DEACTIVATE_(\d+)$/);
+    const deactivateTextMatch = cmdLower.match(/^(?:deactivate|pause)\s+(\d+)$/);
+    if (deactivatePayloadMatch || deactivateTextMatch) {
+      const targetId = Number(deactivatePayloadMatch ? deactivatePayloadMatch[1] : deactivateTextMatch![1]);
+      const owned = await findOwnedListing(targetId);
+      if (!owned) {
+        const notFoundMsg = `⚠️ Listing #${targetId} was not found under your landlord account.`;
+        queuePayload(createTextMessage(phone, notFoundMsg));
+        await dispatchAll();
+        return { phone, action: "DEACTIVATE_NOT_FOUND", replyText: notFoundMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+      const res = await deactivateListingLifecycle(sharedDb, {
+        listingId: targetId,
+        requesterId: resolveEffectiveRequesterId(owned),
+        isAdmin: false,
+        targetStatus: "Inactive",
+      });
+      if (!res.ok) {
+        const errMsg = `⚠️ ${res.error || "Unable to delist property."}`;
+        queuePayload(createTextMessage(phone, errMsg));
+        await dispatchAll();
+        return { phone, action: "DEACTIVATE_REJECTED", replyText: errMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+      const pauseMsg =
+        `✅ *Listing #${targetId} Delisted*\n\n` +
+        `It is now removed from tenant search while keeping your photos, details, and analytics.`;
+      queuePayload(
+        createButtonMessage(phone, pauseMsg, [
+          { id: `CMD_RENEW_${targetId}`, title: "🔄 Relist 30 Days" },
+          { id: `CMD_RENTED_${targetId}`, title: "🏠 Mark Rented" },
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+        ])
+      );
+      await dispatchAll();
+      return { phone, action: "LISTING_DEACTIVATED", replyText: pauseMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    // 2. Mark Rented / Occupied
+    const rentedPayloadMatch = cmdPayload?.match(/^CMD_RENTED_(\d+)$/);
+    const rentedTextMatch = cmdLower.match(/^(?:rented|occupied)\s+(\d+)$/);
+    if (rentedPayloadMatch || rentedTextMatch) {
+      const targetId = Number(rentedPayloadMatch ? rentedPayloadMatch[1] : rentedTextMatch![1]);
+      const owned = await findOwnedListing(targetId);
+      if (!owned) {
+        const notFoundMsg = `⚠️ Listing #${targetId} was not found under your landlord account.`;
+        queuePayload(createTextMessage(phone, notFoundMsg));
+        await dispatchAll();
+        return { phone, action: "RENTED_NOT_FOUND", replyText: notFoundMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+      const res = await deactivateListingLifecycle(sharedDb, {
+        listingId: targetId,
+        requesterId: resolveEffectiveRequesterId(owned),
+        isAdmin: false,
+        targetStatus: "Rented",
+      });
+      if (!res.ok) {
+        const errMsg = `⚠️ ${res.error || "Unable to mark listing as rented."}`;
+        queuePayload(createTextMessage(phone, errMsg));
+        await dispatchAll();
+        return { phone, action: "RENTED_REJECTED", replyText: errMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+      const rentedMsg =
+        `🏠 *Listing #${targetId} Marked as Rented*\n\n` +
+        `It has been removed from public tenant search while keeping your details and analytics.\n` +
+        `If it becomes available again later, tap *Relist 30 Days* below:`;
+      queuePayload(
+        createButtonMessage(phone, rentedMsg, [
+          { id: `CMD_RENEW_${targetId}`, title: "🔄 Relist 30 Days" },
+          { id: `CMD_PROPERTY_STATS_${targetId}`, title: "📊 Property Stats" },
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+        ])
+      );
+      await dispatchAll();
+      return { phone, action: "LISTING_MARKED_RENTED", replyText: rentedMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    // 3a. Reactivate Confirmation Execution
+    const reactivateConfirmMatch = cmdPayload?.match(/^REACTIVATE_CONFIRM_(\d+)$/);
+    if (reactivateConfirmMatch) {
+      const targetId = Number(reactivateConfirmMatch[1]);
+      const owned = await findOwnedListing(targetId);
+      if (!owned) {
+        const notFoundMsg = `⚠️ Listing #${targetId} was not found under your landlord account.`;
+        queuePayload(createTextMessage(phone, notFoundMsg));
+        await dispatchAll();
+        return { phone, action: "REACTIVATE_NOT_FOUND", replyText: notFoundMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+      const res = await reactivateListingLifecycle(sharedDb, {
+        listingId: targetId,
+        requesterId: resolveEffectiveRequesterId(owned),
+        isAdmin: false,
+        confirmAvailability: true,
+      });
+      if (!res.ok) {
+        const errMsg = `⚠️ ${res.error || "Unable to reactivate listing."}`;
+        queuePayload(
+          createButtonMessage(phone, errMsg, [
+            { id: `CMD_RENEW_${targetId}`, title: "🔄 Renew 30 Days" },
+            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+          ])
+        );
+        await dispatchAll();
+        return { phone, action: "REACTIVATE_REJECTED", replyText: errMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+      const daysLeft = res.lifecycle?.daysLeft ?? 30;
+      const activeMsg =
+        `✅ *Listing #${targetId} Reactivated!*\n\n` +
+        `Thank you for confirming availability. Your property is live again in website and WhatsApp searches with *${daysLeft} day(s)* remaining.`;
+      queuePayload(
+        createButtonMessage(phone, activeMsg, [
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+          { id: `CMD_DEACTIVATE_${targetId}`, title: "⏸️ Pause Listing" },
+          { id: `CMD_PROPERTY_STATS_${targetId}`, title: "📊 Property Stats" },
+        ])
+      );
+      await dispatchAll();
+      return { phone, action: "LISTING_REACTIVATED", replyText: activeMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    // 3b. Reactivate Confirmation Prompt
+    const reactivatePayloadMatch = cmdPayload?.match(/^CMD_REACTIVATE_(\d+)$/);
+    const reactivateTextMatch = cmdLower.match(/^reactivate\s+(\d+)$/);
+    if (reactivatePayloadMatch || reactivateTextMatch) {
+      const targetId = Number(reactivatePayloadMatch ? reactivatePayloadMatch[1] : reactivateTextMatch![1]);
+      const target = await findOwnedListing(targetId);
+      if (!target) {
+        const notFoundMsg = `⚠️ Listing #${targetId} was not found under your landlord account.`;
+        queuePayload(createTextMessage(phone, notFoundMsg));
+        await dispatchAll();
+        return { phone, action: "REACTIVATE_NOT_FOUND", replyText: notFoundMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+      const snap = computeListingLifecycleSnapshot(target);
+      if (snap.status === "Hidden" || snap.status === "Removed") {
+        const modMsg = `🔒 Listing #${targetId} is currently *${snap.status}* by BunkBy moderation and cannot be reactivated.`;
+        queuePayload(createTextMessage(phone, modMsg));
+        await dispatchAll();
+        return { phone, action: "REACTIVATE_MODERATION_BLOCKED", replyText: modMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+      if (snap.status === "Rented" || snap.status === "Expired" || snap.remainingActiveMs <= 0) {
+        const renewMsg = `⏳ Listing #${targetId} is *${snap.status}* (${snap.daysLeft} days left). Please renew it to confirm availability and start a fresh 30-day period.`;
+        queuePayload(
+          createButtonMessage(phone, renewMsg, [
+            { id: `CMD_RENEW_${targetId}`, title: "🔄 Renew 30 Days" },
+            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+          ])
+        );
+        await dispatchAll();
+        return { phone, action: "REACTIVATE_REQUIRES_RENEWAL", replyText: renewMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+      const promptMsg =
+        `▶️ *Confirm Availability to Reactivate #${target.id}*\n\n` +
+        `"${target.title}" (${target.suburb}) — $${target.price}/${target.rent_cycle || "Month"}\n` +
+        `⏳ Saved time remaining: *${snap.daysLeft} day(s)*\n\n` +
+        `Please confirm this property is still available to tenants before going live again:`;
+      queuePayload(
+        createButtonMessage(phone, promptMsg, [
+          { id: `REACTIVATE_CONFIRM_${target.id}`, title: "✅ Yes, Available" },
+          { id: "CMD_MY_LISTINGS", title: "❌ Cancel" },
+        ])
+      );
+      await dispatchAll();
+      return { phone, action: "REACTIVATE_CONFIRMATION_PROMPT", replyText: promptMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    // 4a. Renew Execution (button confirm OR `renew <id> price <amount>`)
+    const renewConfirmMatch = cmdPayload?.match(/^RENEW_CONFIRM_(\d+)$/);
+    const renewWithPriceMatch = cmdLower.match(/^renew\s+(\d+)\s+price\s+(\d+(?:\.\d+)?)$/);
+    if (renewConfirmMatch || renewWithPriceMatch) {
+      const targetId = Number(renewConfirmMatch ? renewConfirmMatch[1] : renewWithPriceMatch![1]);
+      const owned = await findOwnedListing(targetId);
+      if (!owned) {
+        const notFoundMsg = `⚠️ Listing #${targetId} was not found under your landlord account.`;
+        queuePayload(createTextMessage(phone, notFoundMsg));
+        await dispatchAll();
+        return { phone, action: "RENEW_NOT_FOUND", replyText: notFoundMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+      const updatedPrice = renewWithPriceMatch ? Number(renewWithPriceMatch[2]) : undefined;
+      const res = await renewListingLifecycle(sharedDb, {
+        listingId: targetId,
+        requesterId: resolveEffectiveRequesterId(owned),
+        isAdmin: false,
+        confirmAvailability: true,
+        confirmDetails: true,
+        updates: updatedPrice !== undefined ? { price: updatedPrice } : undefined,
+      });
+      if (!res.ok) {
+        const errMsg = `⚠️ ${res.error || "Unable to renew listing."}`;
+        queuePayload(createTextMessage(phone, errMsg));
+        await dispatchAll();
+        return { phone, action: "RENEW_REJECTED", replyText: errMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+      const snap = res.lifecycle!;
+      const renewedMsg =
+        `🔄 *Listing #${targetId} Relisted for 30 Days!*\n\n` +
+        `• *Title:* ${owned.title}\n` +
+        `• *Rate:* $${updatedPrice !== undefined ? updatedPrice : owned.price}/${owned.rent_cycle || "Month"}\n` +
+        `• *Active Until:* ${snap.expiryDate} UTC\n\n` +
+        `Your listing is live again and all historical analytics remain preserved.`;
+      queuePayload(
+        createButtonMessage(phone, renewedMsg, [
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+          { id: `CMD_PROPERTY_STATS_${targetId}`, title: "📊 Property Stats" },
+        ])
+      );
+      await dispatchAll();
+      return { phone, action: "LISTING_RENEWED", replyText: renewedMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    // 4b. Relist Confirmation & Details Review Prompt
+    const renewPayloadMatch = cmdPayload?.match(/^CMD_RENEW_(\d+)$/);
+    const renewTextMatch = cmdLower.match(/^(?:renew|relist)\s+(\d+)$/);
+    if (renewPayloadMatch || renewTextMatch) {
+      const targetId = Number(renewPayloadMatch ? renewPayloadMatch[1] : renewTextMatch![1]);
+      const target = await findOwnedListing(targetId);
+      if (!target) {
+        const notFoundMsg = `⚠️ Listing #${targetId} was not found under your landlord account.`;
+        queuePayload(createTextMessage(phone, notFoundMsg));
+        await dispatchAll();
+        return { phone, action: "RENEW_NOT_FOUND", replyText: notFoundMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+      const snap = computeListingLifecycleSnapshot(target);
+      if (snap.status === "Hidden" || snap.status === "Removed") {
+        const modMsg = `🔒 Listing #${targetId} is currently *${snap.status}* by BunkBy moderation and cannot be relisted.`;
+        queuePayload(createTextMessage(phone, modMsg));
+        await dispatchAll();
+        return { phone, action: "RENEW_MODERATION_BLOCKED", replyText: modMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      }
+      const promptMsg =
+        `🔄 *Relist #${target.id} for 30 Days*\n\n` +
+        `• *Property:* ${target.title}\n` +
+        `• *Location:* ${target.suburb}${target.city ? `, ${target.city}` : ""}\n` +
+        `• *Rate:* $${target.price}/${target.rent_cycle || "Month"}\n` +
+        `• *Contact:* ${target.contact_phone || phone}\n\n` +
+        `Tap *Confirm & Relist* if the property is still available and details are accurate:`;
+      queuePayload(
+        createButtonMessage(phone, promptMsg, [
+          { id: `RENEW_CONFIRM_${target.id}`, title: "✅ Confirm & Relist" },
+          { id: `CMD_RENTED_${target.id}`, title: "🏠 Mark Rented" },
+          { id: "CMD_MY_LISTINGS", title: "❌ Cancel" },
+        ])
+      );
+      await dispatchAll();
+      return { phone, action: "RENEW_CONFIRMATION_PROMPT", replyText: promptMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+    }
+
+    // 5. Permanent Delist / Delete confirmation & prompt
     const confirmMatch = cmdPayload?.match(/^DEL_CONFIRM_(\d+)$/);
     const promptMatch = cmdPayload?.match(/^DEL_PROMPT_(\d+)$/);
     const textDelMatch = cmdLower.match(/^(?:delete|del|remove)\s+(\d+)$/);
@@ -1201,7 +1504,8 @@ async function processWhatsAppMessageInternal(
       const delId = Number(confirmMatch[1]);
       db.prepare(`
         UPDATE listings
-        SET verification_status = 'Delisted'
+        SET verification_status = 'Delisted',
+            expiry_date = NULL
         WHERE id = ?
           AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')
           AND (
@@ -1209,7 +1513,7 @@ async function processWhatsAppMessageInternal(
             (landlord_id IS NULL AND (contact_phone = ? OR contact_phone LIKE ?))
           )
       `).run(delId, ...candidates, phone, `%${last9}%`);
-      const delMsg = `🗑️ *Listing #${delId} has been removed from BunkBy.*`;
+      const delMsg = `🗑️ *Listing #${delId} has been delisted from BunkBy.*`;
       queuePayload(
         createButtonMessage(phone, delMsg, [
           { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
@@ -1225,8 +1529,7 @@ async function processWhatsAppMessageInternal(
       const targetId = Number(promptMatch ? promptMatch[1] : textDelMatch![1]);
       const target = db.prepare(`
         SELECT id, title, suburb FROM listings
-        WHERE id = ? AND verification_status != 'Delisted'
-          AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')
+        WHERE id = ? AND COALESCE(verification_status, 'Active') NOT IN ('Delisted', 'Hidden', 'Removed')
           AND (
             landlord_id IN (${idPlaceholders}) OR
             (landlord_id IS NULL AND (contact_phone = ? OR contact_phone LIKE ?))
@@ -1238,10 +1541,10 @@ async function processWhatsAppMessageInternal(
         await dispatchAll();
         return { phone, action: "DELETE_NOT_FOUND", replyText: notFoundMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
       }
-      const confirmPrompt = `⚠️ *Confirm Deletion of Listing #${target.id}*\n\n"${target.title}" in ${target.suburb}\n\nAre you sure?`;
+      const confirmPrompt = `⚠️ *Confirm Delisting of Listing #${target.id}*\n\n"${target.title}" in ${target.suburb}\n\nAre you sure?`;
       queuePayload(
         createButtonMessage(phone, confirmPrompt, [
-          { id: `DEL_CONFIRM_${target.id}`, title: "🗑️ Yes, Delete" },
+          { id: `DEL_CONFIRM_${target.id}`, title: "🗑️ Yes, Delist" },
           { id: "CMD_MY_LISTINGS", title: "❌ Cancel / Keep" }
         ])
       );
@@ -1249,16 +1552,18 @@ async function processWhatsAppMessageInternal(
       return { phone, action: "DELETE_CONFIRMATION_PROMPT", replyText: confirmPrompt, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
     }
 
+    // 6. Button-first My Listings view (Active vs Delisted after 30 days)
     const items = db.prepare(
-      `SELECT id, title, suburb, price, rent_cycle FROM listings
-       WHERE verification_status != 'Delisted'
-         AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')
-         AND (landlord_id IN (${idPlaceholders}) OR (landlord_id IS NULL AND (contact_phone = ? OR contact_phone LIKE ?)))
+      `SELECT id, title, suburb, price, rent_cycle, verification_status,
+              created_at, published_at, expiry_date, remaining_active_ms,
+              paused_at, renewal_count, expired_at
+       FROM listings
+       WHERE (landlord_id IN (${idPlaceholders}) OR (landlord_id IS NULL AND (contact_phone = ? OR contact_phone LIKE ?)))
        ORDER BY id DESC LIMIT 10`
     ).all(...candidates, phone, `%${last9}%`) as any[];
 
     if (items.length === 0) {
-      const emptyMsg = "📋 *You currently have no active listings on BunkBy.*\n\nWould you like to post a property?";
+      const emptyMsg = "📋 *You currently have no listings on BunkBy.*\n\nWould you like to post a property?";
       queuePayload(
         createButtonMessage(phone, emptyMsg, [
           { id: "CMD_START_LISTING", title: "🏡 Post Property" },
@@ -1272,18 +1577,84 @@ async function processWhatsAppMessageInternal(
     const itemIds = items.map((i) => Number(i.id)).filter((id) => Number.isInteger(id) && id > 0);
     const viewCounts = await getPublicListingViewCounts(sharedDb, itemIds);
 
-    let listSummary = `📋 *Your Active BunkBy Listings (${items.length}):*\n\n`;
-    for (const item of items) {
-      const views = viewCounts[String(item.id)] || 0;
-      listSummary += `• *#${item.id}*: ${item.title} (${item.suburb}) - $${item.price}/${item.rent_cycle || "Month"} · ${views} views\n`;
+    const getSimpleStatusLabel = (snap: ReturnType<typeof computeListingLifecycleSnapshot>) => {
+      if (snap.status === "Hidden" || snap.status === "Removed") return "Removed by Moderation";
+      if (snap.status === "Active") return `Active · ${snap.daysLeft}d left`;
+      if (snap.status === "Rented") return "Delisted (Rented)";
+      return "Delisted (30d ended)";
+    };
+
+    if (items.length === 1) {
+      const single = items[0];
+      const views = viewCounts[String(single.id)] || 0;
+      const snap = computeListingLifecycleSnapshot(single);
+      const isModLocked = snap.status === "Hidden" || snap.status === "Removed";
+      const statusDetail = getSimpleStatusLabel(snap);
+
+      const singleMsg =
+        `📋 *Your BunkBy Listing:*\n\n` +
+        `• *#${single.id}:* ${single.title} [${statusDetail}]\n` +
+        `• *Location:* ${single.suburb}\n` +
+        `• *Rate:* $${single.price}/${single.rent_cycle || "Month"}\n` +
+        `• *All-Time Views:* ${views}`;
+
+      const buttons = isModLocked
+        ? [
+            { id: `CMD_PROPERTY_STATS_${single.id}`, title: "📊 Property Stats" },
+            { id: "CMD_START_LISTING", title: "🏡 Add Listing" },
+          ]
+        : snap.status === "Active"
+          ? [
+              { id: `CMD_RENTED_${single.id}`, title: "🏠 Mark Rented" },
+              { id: `CMD_PROPERTY_STATS_${single.id}`, title: "📊 Property Stats" },
+              { id: "CMD_START_LISTING", title: "🏡 Add Listing" },
+            ]
+          : snap.status === "Rented"
+            ? [
+                { id: `CMD_RENEW_${single.id}`, title: "🔄 Relist 30 Days" },
+                { id: `CMD_PROPERTY_STATS_${single.id}`, title: "📊 Property Stats" },
+                { id: "CMD_START_LISTING", title: "🏡 Add Listing" },
+              ]
+            : [
+                { id: `CMD_RENEW_${single.id}`, title: "🔄 Relist 30 Days" },
+                { id: `CMD_RENTED_${single.id}`, title: "🏠 Mark Rented" },
+                { id: `CMD_PROPERTY_STATS_${single.id}`, title: "📊 Property Stats" },
+              ];
+
+      queuePayload(createButtonMessage(phone, singleMsg, buttons));
+      await dispatchAll();
+      return { phone, action: "MY_LISTINGS_LISTED", replyText: singleMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
     }
-    listSummary += `\nReply *PROPERTY STATS [ID]* or *MY STATS* for analytics, or *delete [id]* to remove:`;
+
+    let listSummary = `📋 *Your BunkBy Listings (${items.length}):*\n\n`;
+    const listRows = items.slice(0, 10).map((item) => {
+      const views = viewCounts[String(item.id)] || 0;
+      const snap = computeListingLifecycleSnapshot(item);
+      const statusDetail = getSimpleStatusLabel(snap);
+      listSummary += `• *#${item.id}* [${statusDetail}]: ${item.title} (${item.suburb}) - $${item.price}/${item.rent_cycle || "Month"} · ${views} views\n`;
+      const rowTitle = `#${item.id} ${String(item.title || "Property")}`.slice(0, 24);
+      const rowDesc = `${statusDetail} · ${item.suburb} · $${item.price}`.slice(0, 72);
+      return {
+        id: `CMD_MANAGE_PROP_${item.id}`,
+        title: rowTitle,
+        description: rowDesc,
+      };
+    });
+    listSummary += `\nTap *Manage Property* below to Relist, Mark Rented, or view Stats:`;
+
     queuePayload(
-      createButtonMessage(phone, listSummary, [
-        { id: "CMD_MY_STATS", title: "📊 My Stats" },
-        { id: `DEL_PROMPT_${items[0].id}`, title: `🗑️ Delete #${items[0].id}` },
-        { id: "CMD_START_LISTING", title: "🏡 Add Listing" }
-      ])
+      createListMessage(
+        phone,
+        "Your BunkBy Listings",
+        listSummary,
+        "Manage Property",
+        [
+          {
+            title: "Select a Property",
+            rows: listRows,
+          },
+        ]
+      )
     );
     await dispatchAll();
     return { phone, action: "MY_LISTINGS_LISTED", replyText: listSummary, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
@@ -1430,9 +1801,9 @@ async function processWhatsAppMessageInternal(
       const intendedAction = String(data.intendedAction || "LIST");
       if (intendedAction === "ANALYTICS") {
         const analyticsCmd = parseWhatsAppAnalyticsCommand(
-          String(data.intendedText || "my stats"),
+          String(data.intendedText || "property stats"),
           data.intendedPayload || undefined
-        ) || { kind: "PORTFOLIO_ALL" as const };
+        ) || { kind: "PROPERTY_HELP" as const };
         return await runAnalyticsCommand(analyticsCmd, established.id, established.isAdmin);
       }
       if (intendedAction === "MY_LISTINGS") {
@@ -1566,9 +1937,9 @@ async function processWhatsAppMessageInternal(
       const intendedAction = String(data.intendedAction || "LIST");
       if (intendedAction === "ANALYTICS") {
         const analyticsCmd = parseWhatsAppAnalyticsCommand(
-          String(data.intendedText || "my stats"),
+          String(data.intendedText || "property stats"),
           data.intendedPayload || undefined
-        ) || { kind: "PORTFOLIO_ALL" as const };
+        ) || { kind: "PROPERTY_HELP" as const };
         return await runAnalyticsCommand(analyticsCmd, targetLandlordId, false);
       }
       if (intendedAction === "MY_LISTINGS") {
@@ -2175,18 +2546,20 @@ async function processWhatsAppMessageInternal(
         if (recentExisting) {
           newId = Number(recentExisting.id);
         } else {
-          // Insert directly into real listings table!
+          // Insert directly into real listings table with a 30-day public listing clock!
+          await ensureListingLifecycleColumns(sharedDb);
+          const initialLifecycle = computeInitialListingLifecycle();
           const stmt = db.prepare(`
             INSERT INTO listings (
               title, suburb, price, landlord_id, verification_status, image_url, landmark, city, deposit,
               property_type, tenant_type, rent_cycle, contact_method, contact_phone, amenities,
-              category, business_name, is_premium, listing_tier, expiry_date
-            ) VALUES (?, ?, ?, ?, 'Active', ?, ?, ?, ?, ?, ?, ?, 'Call / Whatsapp', ?, ?, ?, ?, ?, ?, ?)
+              category, business_name, is_premium, listing_tier, expiry_date, published_at, remaining_active_ms
+            ) VALUES (?, ?, ?, ?, 'Active', ?, ?, ?, ?, ?, ?, ?, 'Call / Whatsapp', ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `);
 
           const isPremium = 0;
           const tier = "free";
-          const expiry = null;
+          const expiry = initialLifecycle.expiryDate;
 
           const resolvedCategory = data.category || (
             ["Lodge / Guesthouse", "Hotel", "Lodge", "Guesthouse", "Guest House", "Bed & Breakfast"].includes(data.property_type)
@@ -2216,7 +2589,9 @@ async function processWhatsAppMessageInternal(
             data.business_name || null,
             isPremium,
             tier,
-            expiry
+            expiry,
+            initialLifecycle.publishedAt,
+            initialLifecycle.remainingActiveMs
           );
           newId = Number(result.lastInsertRowid);
         }
@@ -2304,10 +2679,9 @@ async function processWhatsAppMessageInternal(
       }
 
       const listing = db.prepare(
-        "SELECT id, title, business_name, suburb, verification_status FROM listings WHERE id = ?"
+        "SELECT id, title, business_name, suburb, verification_status, expiry_date FROM listings WHERE id = ?"
       ).get(targetId) as any;
-      const status = String(listing?.verification_status || "");
-      if (!listing || status === "Hidden" || status === "Removed" || status === "Delisted") {
+      if (!listing || !isPublicListingEligible(listing)) {
         const unavailMsg = `❌ Listing *#${targetId}* is no longer active on BunkBy.`;
         queuePayload(createTextMessage(phone, unavailMsg));
         await dispatchAll();
@@ -2355,7 +2729,7 @@ async function processWhatsAppMessageInternal(
       `SELECT id, title, business_name, suburb, price
        FROM listings
        WHERE id IN (${placeholders})
-         AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed', 'Delisted')`
+         AND ${publicActiveListingSqlWhere("listings")}`
     ).all(...recentSlice) as any[];
 
     if (activeRows.length === 0) {
@@ -2413,15 +2787,29 @@ async function processWhatsAppMessageInternal(
     !session && (
       buttonPayload === "CMD_MY_LISTINGS" ||
       buttonPayload === "CMD_DELETE_LISTINGS" ||
+      buttonPayload?.startsWith("CMD_MANAGE_PROP_") ||
       buttonPayload?.startsWith("DEL_PROMPT_") ||
       buttonPayload?.startsWith("DEL_CONFIRM_") ||
+      buttonPayload?.startsWith("CMD_DEACTIVATE_") ||
+      buttonPayload?.startsWith("CMD_REACTIVATE_") ||
+      buttonPayload?.startsWith("REACTIVATE_CONFIRM_") ||
+      buttonPayload?.startsWith("CMD_RENEW_") ||
+      buttonPayload?.startsWith("RENEW_CONFIRM_") ||
+      buttonPayload?.startsWith("CMD_RENTED_") ||
       lowerText === "my listings" ||
       lowerText === "delete" ||
       lowerText === "delete listing" ||
       lowerText === "remove listing" ||
       lowerText === "manage listings" ||
       lowerText.startsWith("delete ") ||
-      lowerText.startsWith("del ")
+      lowerText.startsWith("del ") ||
+      lowerText.startsWith("deactivate ") ||
+      lowerText.startsWith("pause ") ||
+      lowerText.startsWith("reactivate ") ||
+      lowerText.startsWith("renew ") ||
+      lowerText.startsWith("relist ") ||
+      lowerText.startsWith("rented ") ||
+      lowerText.startsWith("occupied ")
     );
 
   if (isListCmd || analyticsCmd || isMyListingsCmd) {
@@ -2670,7 +3058,7 @@ async function processWhatsAppMessageInternal(
     `🌍 *What would you like to do today?*\n` +
     `🔍 *Find Accommodation:* Tap *Search Stays* or send a location (e.g. _"cottage in Avondale under $250"_)\n` +
     `🏡 *List a Property:* Tap *Post a Listing* or send *LIST*\n` +
-    `📋 *Account & Analytics:* Tap *My Listings* or send *MY STATS*\n` +
+    `📋 *My Properties:* Tap *My Listings* to manage listings & stats\n` +
     `🔐 *Account Recovery:* Send *RESET PIN* | *LOGOUT* to sign out\n` +
     `❓ *Help:* Send *HELP* or *CANCEL* anytime`;
 

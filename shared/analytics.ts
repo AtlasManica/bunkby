@@ -1342,10 +1342,6 @@ export async function getPublicListingViewCounts(
  * WhatsApp Analytics Command Parser & Verification Helpers
  */
 export type WhatsAppAnalyticsCommand =
-  | { kind: "PORTFOLIO_ALL" }
-  | { kind: "TODAY" }
-  | { kind: "WEEKLY" }
-  | { kind: "MONTHLY" }
   | { kind: "PROPERTY"; listingId: number }
   | { kind: "PROPERTY_HELP" };
 
@@ -1354,10 +1350,6 @@ export function parseWhatsAppAnalyticsCommand(
   buttonPayload?: string | null
 ): WhatsAppAnalyticsCommand | null {
   const payload = String(buttonPayload || "").trim().toUpperCase();
-  if (payload === "CMD_MY_STATS" || payload === "CMD_STATS") return { kind: "PORTFOLIO_ALL" };
-  if (payload === "CMD_TODAY_STATS") return { kind: "TODAY" };
-  if (payload === "CMD_WEEKLY_REPORT") return { kind: "WEEKLY" };
-  if (payload === "CMD_MONTHLY_REPORT") return { kind: "MONTHLY" };
   if (payload.startsWith("CMD_PROPERTY_STATS_")) {
     const id = normalizeListingIdParam(payload.replace("CMD_PROPERTY_STATS_", ""));
     if (id) return { kind: "PROPERTY", listingId: id };
@@ -1367,29 +1359,11 @@ export function parseWhatsAppAnalyticsCommand(
   if (!clean) return null;
 
   if (
-    clean === "my stats" ||
-    clean === "stats" ||
-    clean === "analytics" ||
-    clean === "my analytics" ||
+    clean === "property stats" ||
     clean === "property report" ||
-    clean === "my report"
+    clean === "stats" ||
+    clean === "analytics"
   ) {
-    return { kind: "PORTFOLIO_ALL" };
-  }
-
-  if (clean === "today stats" || clean === "today report" || clean === "daily stats" || clean === "daily report") {
-    return { kind: "TODAY" };
-  }
-
-  if (clean === "weekly report" || clean === "weekly stats" || clean === "7 day report" || clean === "7 days stats") {
-    return { kind: "WEEKLY" };
-  }
-
-  if (clean === "monthly report" || clean === "monthly stats" || clean === "30 day report" || clean === "30 days stats") {
-    return { kind: "MONTHLY" };
-  }
-
-  if (clean === "property stats" || clean === "property report") {
     return { kind: "PROPERTY_HELP" };
   }
 
@@ -1485,123 +1459,18 @@ export async function verifyWhatsAppAnalyticsLandlord(
 }
 
 export function formatWhatsAppPropertyReport(
-  prop: PropertyAnalyticsMetrics,
-  focus: "ALL" | "TODAY" | "WEEKLY" | "MONTHLY" = "ALL"
+  prop: PropertyAnalyticsMetrics
 ): string {
-  const header = `BUNKBY PROPERTY REPORT\n\nYour property: *${prop.title}* (#${prop.listingId})`;
-
-  const todayBlock =
-    `Today:\n` +
-    `- Total Views: ${prop.viewsToday} (Web: ${prop.websiteViewsToday} | WhatsApp: ${prop.whatsappViewsToday})\n` +
-    `- Unique visitors: ${prop.uniqueVisitorsToday}\n` +
-    `- WhatsApp clicks: ${prop.whatsappClicksToday}\n` +
-    `- Phone clicks: ${prop.phoneClicksToday}\n` +
-    `- Shares: ${prop.sharesToday}`;
-
-  const weeklyBlock =
-    `Last 7 days:\n` +
-    `- Total Views: ${prop.views7d} (Web: ${prop.websiteViews7d} | WhatsApp: ${prop.whatsappViews7d})\n` +
-    `- Unique visitors: ${prop.uniqueVisitors7d}\n` +
-    `- WhatsApp clicks: ${prop.whatsappClicks7d}\n` +
-    `- Phone clicks: ${prop.phoneClicks7d}\n` +
-    `- Shares: ${prop.shares7d}`;
-
-  const monthlyBlock =
-    `Last 30 days:\n` +
-    `- Total Views: ${prop.views30d} (Web: ${prop.websiteViews30d} | WhatsApp: ${prop.whatsappViews30d})\n` +
-    `- Unique visitors: ${prop.uniqueVisitors30d}\n` +
-    `- WhatsApp clicks: ${prop.whatsappClicks30d}\n` +
-    `- Phone clicks: ${prop.phoneClicks30d}\n` +
-    `- Shares: ${prop.shares30d}`;
-
-  const allTimeLine =
-    `All-time total: ${prop.totalViews} views ` +
-    `(Website: ${prop.websiteViews} | WhatsApp delivered: ${prop.whatsappViews} | ${prop.uniqueVisitors} unique visitors)\n` +
-    `WhatsApp dispatches: ${prop.whatsappViews} delivered | ${prop.whatsappPendingDispatches} pending | ${prop.whatsappFailedDispatches} failed`;
-
-  if (focus === "TODAY") {
-    return `${header}\n\n${todayBlock}\n\n${allTimeLine}`;
-  }
-  if (focus === "WEEKLY") {
-    return `${header}\n\n${weeklyBlock}\n\n${allTimeLine}`;
-  }
-  if (focus === "MONTHLY") {
-    return `${header}\n\n${monthlyBlock}\n\n${allTimeLine}`;
-  }
-
-  return `${header}\n\n${todayBlock}\n\n${weeklyBlock}\n\n${monthlyBlock}\n\n${allTimeLine}`;
-}
-
-export function formatWhatsAppPortfolioReport(
-  result: LandlordAnalyticsResult,
-  focus: "ALL" | "TODAY" | "WEEKLY" | "MONTHLY" = "ALL"
-): string {
-  const { summary, properties } = result;
-  if (properties.length === 0) {
-    return (
-      `BUNKBY PROPERTY REPORT\n\n` +
-      `You currently have no listings under your account.\n` +
-      `Reply *LIST* to publish a property on BunkBy.`
-    );
-  }
-
-  if (properties.length === 1) {
-    return formatWhatsAppPropertyReport(properties[0], focus);
-  }
-
-  const header = `BUNKBY PROPERTY REPORT\n\nPortfolio Overview (${summary.propertyCount} properties)`;
-
-  const todayBlock =
-    `Today:\n` +
-    `- Total Views: ${summary.viewsToday} (Web: ${summary.websiteViewsToday} | WhatsApp: ${summary.whatsappViewsToday})\n` +
-    `- Unique visitors: ${summary.uniqueVisitorsToday}\n` +
-    `- WhatsApp clicks: ${summary.whatsappClicksToday}\n` +
-    `- Phone clicks: ${summary.phoneClicksToday}\n` +
-    `- Shares: ${summary.sharesToday}`;
-
-  const weeklyBlock =
-    `Last 7 days:\n` +
-    `- Total Views: ${summary.views7d} (Web: ${summary.websiteViews7d} | WhatsApp: ${summary.whatsappViews7d})\n` +
-    `- Unique visitors: ${summary.uniqueVisitors7d}\n` +
-    `- WhatsApp clicks: ${summary.whatsappClicks7d}\n` +
-    `- Phone clicks: ${summary.phoneClicks7d}\n` +
-    `- Shares: ${summary.shares7d}`;
-
-  const monthlyBlock =
-    `Last 30 days:\n` +
-    `- Total Views: ${summary.views30d} (Web: ${summary.websiteViews30d} | WhatsApp: ${summary.whatsappViews30d})\n` +
-    `- Unique visitors: ${summary.uniqueVisitors30d}\n` +
-    `- WhatsApp clicks: ${summary.whatsappClicks30d}\n` +
-    `- Phone clicks: ${summary.phoneClicks30d}\n` +
-    `- Shares: ${summary.shares30d}`;
-
-  let propLines = `By property:\n`;
-  for (const p of properties.slice(0, 8)) {
-    const periodViews =
-      focus === "TODAY" ? p.viewsToday : focus === "WEEKLY" ? p.views7d : focus === "MONTHLY" ? p.views30d : p.totalViews;
-    const periodWeb =
-      focus === "TODAY" ? p.websiteViewsToday : focus === "WEEKLY" ? p.websiteViews7d : focus === "MONTHLY" ? p.websiteViews30d : p.websiteViews;
-    const periodWa =
-      focus === "TODAY" ? p.whatsappViewsToday : focus === "WEEKLY" ? p.whatsappViews7d : focus === "MONTHLY" ? p.whatsappViews30d : p.whatsappViews;
-    propLines += `- *#${p.listingId}* ${p.title}: ${periodViews} views (Web ${periodWeb} / WA ${periodWa}), ${p.whatsappClicks} WA clicks, ${p.phoneClicks} calls\n`;
-  }
-  propLines += `\nReply *PROPERTY STATS [ID]* (e.g. *PROPERTY STATS ${properties[0].listingId}*) for a single property breakdown.`;
-
-  const dispatchLine = `WhatsApp dispatches: ${summary.whatsappViews} delivered | ${summary.whatsappPendingDispatches} pending | ${summary.whatsappFailedDispatches} failed`;
-
-  if (focus === "TODAY") {
-    return `${header}\n\n${todayBlock}\n\n${dispatchLine}\n\n${propLines}`;
-  }
-  if (focus === "WEEKLY") {
-    return `${header}\n\n${weeklyBlock}\n\n${dispatchLine}\n\n${propLines}`;
-  }
-  if (focus === "MONTHLY") {
-    return `${header}\n\n${monthlyBlock}\n\n${dispatchLine}\n\n${propLines}`;
-  }
-
   return (
-    `${header}\n\n${todayBlock}\n\n${weeklyBlock}\n\n${monthlyBlock}\n\n` +
-    `All-time total: ${summary.totalViews} views (Website: ${summary.websiteViews} | WhatsApp delivered: ${summary.whatsappViews} | ${summary.uniqueVisitors} unique visitors)\n` +
-    `${dispatchLine}\n\n${propLines}`
+    `BUNKBY PROPERTY REPORT\n\n` +
+    `Your property: *${prop.title}* (#${prop.listingId})\n\n` +
+    `All-time totals:\n` +
+    `- Website views: ${prop.websiteViews}\n` +
+    `- WhatsApp views: ${prop.whatsappViews}\n` +
+    `- Unique visitors: ${prop.uniqueVisitors}\n` +
+    `- WhatsApp clicks: ${prop.whatsappClicks}\n` +
+    `- Phone clicks: ${prop.phoneClicks}\n` +
+    `- Shares: ${prop.shares}`
   );
 }
+

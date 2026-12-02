@@ -961,7 +961,7 @@ export async function getActiveWhatsAppLandlordSession(
         status: "unseal_failed_key_unavailable",
         phoneMasked,
         message:
-          "Existing WhatsApp session could not be decrypted; previous sealing key is unavailable. Landlord will be asked to re-authenticate with PIN unless the prior key is supplied via SESSION_SEALING_PREVIOUS_SECRETS.",
+          "Existing WhatsApp session could not be decrypted with active or fallback sealing keys. Landlord will be asked to re-authenticate with PIN.",
       });
       return null;
     }

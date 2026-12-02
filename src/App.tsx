@@ -1,6 +1,6 @@
 import { compressImageFile } from "./utils/imageCompressor";
 import { formatPhoneTelHref, trackPropertyEvent } from "./utils/analyticsClient";
-import type { PortfolioAnalyticsSummary, PropertyAnalyticsMetrics } from "../shared/analytics";
+import type { PropertyAnalyticsMetrics } from "../shared/analytics";
 
 // Helper to extract the 1st (primary) photo for any room listing
 // Safely handles JSON array strings, array objects, single URLs, or fallback placeholders
@@ -130,8 +130,7 @@ import {
   EyeOff,
   RotateCcw,
   Flag,
-  Filter,
-  BarChart3
+  Filter
 } from "lucide-react";
 import { RoomListing, PropertyType, TenantType, ContactMethod, RentFrequency, ListingCategory } from "./types";
 import { 
@@ -792,15 +791,53 @@ export default function App() {
     };
   }, [userProfile?.role, userProfile?.token]);
 
+  // Landlord Full Portfolio State (authenticated; includes all 7 lifecycle statuses)
+  const [landlordListings, setLandlordListings] = useState<RoomListing[]>([]);
+  const [isLoadingLandlordListings, setIsLoadingLandlordListings] = useState(false);
+
+  const fetchLandlordListings = async (tokenOverride?: string) => {
+    const activeToken = tokenOverride || userProfile?.token;
+    if (!activeToken) {
+      setLandlordListings([]);
+      return;
+    }
+    setIsLoadingLandlordListings(true);
+    try {
+      const res = await fetch("/api/landlords/listings", {
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${activeToken}`,
+          "x-landlord-token": activeToken,
+        },
+      });
+      if (res.status === 401) {
+        return;
+      }
+      const parsed = await parseJsonResponse<{ listings?: RoomListing[] }>(res);
+      if (parsed.ok && Array.isArray(parsed.data?.listings)) {
+        setLandlordListings(parsed.data.listings);
+      }
+    } catch (_) {
+    } finally {
+      setIsLoadingLandlordListings(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!userProfile?.token) {
+      setLandlordListings([]);
+      return;
+    }
+    void fetchLandlordListings(userProfile.token);
+  }, [userProfile?.token, activeTab]);
+
   // Landlord Property Analytics State (fetched strictly server-side per authenticated landlord)
-  const [landlordAnalyticsSummary, setLandlordAnalyticsSummary] = useState<PortfolioAnalyticsSummary | null>(null);
   const [landlordAnalyticsById, setLandlordAnalyticsById] = useState<Record<string, PropertyAnalyticsMetrics>>({});
   const [isLoadingAnalytics, setIsLoadingAnalytics] = useState(false);
 
   useEffect(() => {
     if (activeTab !== "landlord" || !userProfile?.token) {
       if (!userProfile?.token) {
-        setLandlordAnalyticsSummary(null);
         setLandlordAnalyticsById({});
       }
       return;
@@ -819,9 +856,6 @@ export default function App() {
       })
       .then((data) => {
         if (cancelled || !data) return;
-        if (data.summary) {
-          setLandlordAnalyticsSummary(data.summary);
-        }
         if (Array.isArray(data.properties)) {
           const map: Record<string, PropertyAnalyticsMetrics> = {};
           for (const prop of data.properties) {
@@ -838,7 +872,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeTab, userProfile?.token, listings.length]);
+  }, [activeTab, userProfile?.token, listings.length, landlordListings.length]);
 
   // Soft Gate State for Lead Tracking (saves name/phone to local storage)
   const [isSoftGateOpen, setIsSoftGateOpen] = useState(false);
@@ -1462,7 +1496,7 @@ export default function App() {
         });
         const parsed = await parseJsonResponse<{ status?: string; isPremium?: boolean; listingTier?: string; expiryDate?: string | null; error?: string }>(res);
         if (parsed.ok) {
-           setListings(prev => prev.map(item => String(item.id) === String(isEditing) ? {
+           const applyEdit = (item: any) => String(item.id) === String(isEditing) ? {
              ...item,
              ...finalPayload,
              price: Number(finalPayload.price),
@@ -1471,7 +1505,10 @@ export default function App() {
              isPremium: parsed.data?.isPremium ?? item.isPremium,
              listingTier: parsed.data?.listingTier ?? item.listingTier,
              expiryDate: parsed.data?.expiryDate ?? item.expiryDate,
-           } : item));
+           } : item;
+           setListings(prev => prev.map(applyEdit));
+           setLandlordListings(prev => prev.map(applyEdit));
+           void fetchLandlordListings();
            showToast("✨ Accommodation specifications updated successfully!");
         } else {
            showToast(parsed.data?.error || "⚠️ Failed to update room data");
@@ -1486,7 +1523,7 @@ export default function App() {
            },
            body: JSON.stringify(finalPayload)
         });
-        const parsed = await parseJsonResponse<{ id?: number | string; landlord_id?: number; status?: string; error?: string }>(res);
+        const parsed = await parseJsonResponse<{ id?: number | string; landlord_id?: number; status?: string; publishedAt?: string | null; expiryDate?: string | null; remainingActiveMs?: number; daysLeft?: number; error?: string }>(res);
         if (parsed.ok && parsed.data) {
            const data = parsed.data;
            const newListing = {
@@ -1496,12 +1533,17 @@ export default function App() {
               status: data.status || "Active",
               isPremium: false,
               listingTier: "free",
-              expiryDate: null,
+              publishedAt: data.publishedAt ?? new Date().toISOString(),
+              expiryDate: data.expiryDate ?? null,
+              remainingActiveMs: data.remainingActiveMs ?? 30 * 24 * 3600 * 1000,
+              daysLeft: data.daysLeft ?? 30,
               leadsCount: 0,
               isSample: false,
               created_at: new Date().toISOString()
            };
            setListings(prev => [newListing, ...prev]);
+           setLandlordListings(prev => [newListing as RoomListing, ...prev]);
+           void fetchLandlordListings();
            showToast("🎉 Listing published live on BunkBy!");
         } else {
           showToast(parsed.data?.error || "⚠️ Network issue, unable to list room right now");
@@ -1724,6 +1766,7 @@ export default function App() {
       }).catch(() => {});
     }
     setUserProfile(null);
+    setLandlordListings([]);
     clearUserProfileSession();
     if (activeTab === "account") {
       navigateTo("/", "browse");
@@ -1813,35 +1856,134 @@ export default function App() {
     showToast("🗑️ Image removed.");
   };
 
-  // Toggle Room Inactive/Delisted ("as soon as they get a tenant")
-  const handleToggleDelist = async (id: string | number) => {
+  // Lifecycle Management State & Handlers (Mark Rented & Relist for 30 Days)
+  const [renewModal, setRenewModal] = useState<{
+    room: RoomListing;
+    confirmAvailability: boolean;
+    confirmDetails: boolean;
+    title: string;
+    price: number;
+    deposit: number;
+    frequency: string;
+    phone: string;
+  } | null>(null);
+  const [isRenewing, setIsRenewing] = useState(false);
+
+  const refreshPublicListings = async () => {
     try {
-      const res = await fetch(`/api/rooms/${id}/toggle-status`, { 
-        method: "POST",
-        headers: { 
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${userProfile?.token || ""}`,
-          "x-landlord-token": userProfile?.token || ""
-        },
-        body: JSON.stringify({})
-      });
-      const parsed = await parseJsonResponse<{ status?: string; error?: string }>(res);
-      if (parsed.ok && parsed.data) {
-        const data = parsed.data;
-        setListings(prev => prev.map(item => {
-          if (String(item.id) === String(id)) {
-            const nextStatus = data.status;
-            showToast(nextStatus === "Delisted" ? "📴 Room successfully delisted/rented out!" : "🔛 Room reactivated and active!");
-            return { ...item, status: nextStatus };
-          }
-          return item;
-        }));
-      } else {
-        showToast(parsed.data?.error || "⚠️ Could not change room status.");
+      const pubRes = await fetch("/api/listings", { headers: { Accept: "application/json" } });
+      if (pubRes.ok) {
+        const pubData = await pubRes.json().catch(() => null);
+        if (Array.isArray(pubData?.listings)) {
+          setListings(pubData.listings);
+          try {
+            sessionStorage.setItem("bunkby_listings_v1", JSON.stringify(pubData.listings));
+          } catch {}
+        }
       }
-    } catch (e) {
-      console.error(e);
-      showToast("⚠️ Could not toggle status");
+    } catch (_) {}
+  };
+
+  const handleMarkRented = async (room: RoomListing) => {
+    if (!userProfile?.token) return;
+    try {
+      const res = await fetch(`/api/rooms/${room.id}/deactivate`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${userProfile.token}`,
+          "x-landlord-token": userProfile.token,
+        },
+        body: JSON.stringify({ targetStatus: "Rented" }),
+      });
+      const parsed = await parseJsonResponse<{
+        status?: string;
+        lifecycle?: any;
+        error?: string;
+      }>(res);
+      if (parsed.ok && parsed.data) {
+        const snap = parsed.data.lifecycle;
+        const nextStatus = parsed.data.status || "Rented";
+        setListings((prev) => prev.filter((item) => String(item.id) !== String(room.id)));
+        setLandlordListings((prev) =>
+          prev.map((item) =>
+            String(item.id) === String(room.id)
+              ? {
+                  ...item,
+                  status: nextStatus,
+                  verification_status: nextStatus,
+                  expiryDate: snap?.expiryDate ?? null,
+                  remainingActiveMs: 0,
+                  daysLeft: 0,
+                }
+              : item
+          )
+        );
+        void fetchLandlordListings();
+        showToast("🏠 Listing marked as Rented and removed from public search.");
+      } else {
+        showToast(parsed.data?.error || "⚠️ Could not mark listing as rented.");
+      }
+    } catch (_) {
+      showToast("⚠️ Network error updating listing status.");
+    }
+  };
+
+  const openRenewModal = (room: RoomListing) => {
+    setRenewModal({
+      room,
+      confirmAvailability: false,
+      confirmDetails: true,
+      title: room.title || "",
+      price: Number(room.price || 0),
+      deposit: Number(room.deposit || 0),
+      frequency: room.frequency || "Month",
+      phone: room.phone || userProfile?.phone || "",
+    });
+  };
+
+  const handleConfirmRenew = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renewModal || !userProfile?.token) return;
+    if (!renewModal.confirmAvailability) {
+      showToast("⚠️ Please confirm this property is still available.");
+      return;
+    }
+    if (!renewModal.confirmDetails) {
+      showToast("⚠️ Please confirm that your listing details are accurate.");
+      return;
+    }
+    setIsRenewing(true);
+    try {
+      const res = await fetch(`/api/rooms/${renewModal.room.id}/renew`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${userProfile.token}`,
+          "x-landlord-token": userProfile.token,
+        },
+        body: JSON.stringify({
+          confirmAvailability: true,
+          confirmDetails: true,
+          title: renewModal.title.trim(),
+          price: Number(renewModal.price),
+          deposit: Number(renewModal.deposit),
+          rent_cycle: renewModal.frequency,
+          contact_phone: renewModal.phone.trim(),
+        }),
+      });
+      const parsed = await parseJsonResponse<{ status?: string; lifecycle?: any; error?: string }>(res);
+      if (parsed.ok && parsed.data) {
+        setRenewModal(null);
+        showToast("🔄 Listing relisted for another 30 days!");
+        await Promise.all([fetchLandlordListings(), refreshPublicListings()]);
+      } else {
+        showToast(parsed.data?.error || "⚠️ Unable to relist property.");
+      }
+    } catch (_) {
+      showToast("⚠️ Network error renewing listing.");
+    } finally {
+      setIsRenewing(false);
     }
   };
 
@@ -1939,6 +2081,7 @@ export default function App() {
         });
         if (res.ok) {
           setListings((prev) => prev.filter((item) => String(item.id) !== String(targetId)));
+          setLandlordListings((prev) => prev.filter((item) => String(item.id) !== String(targetId)));
           setAdminListings((prev) => prev.filter((item) => String(item.id) !== String(targetId)));
           finishSuccess(
             "Property Deleted Successfully",
@@ -2680,9 +2823,6 @@ export default function App() {
                   >
                     <Building className="w-3.5 h-3.5 stroke-[2.5]" />
                     <span>All Stays</span>
-                    <span className="text-[10px] bg-black/40 px-1.5 py-0.5 rounded-full font-mono font-black text-white">
-                      {listings.filter(r => r.status === "Active").length}
-                    </span>
                   </button>
 
                   <button
@@ -2701,9 +2841,6 @@ export default function App() {
                   >
                     <Home className="w-3.5 h-3.5 stroke-[2.5]" />
                     <span>Residential</span>
-                    <span className="text-[10px] bg-black/40 px-1.5 py-0.5 rounded-full font-mono font-black text-white">
-                      {listings.filter(r => r.status === "Active" && getListingCategoryInfo(r).key === "residential").length}
-                    </span>
                   </button>
 
                   <button
@@ -2722,9 +2859,6 @@ export default function App() {
                   >
                     <Hotel className="w-3.5 h-3.5 stroke-[2.5]" />
                     <span>Hospitality</span>
-                    <span className="text-[10px] bg-black/40 px-1.5 py-0.5 rounded-full font-mono font-black text-white">
-                      {listings.filter(r => r.status === "Active" && getListingCategoryInfo(r).key === "hospitality").length}
-                    </span>
                   </button>
                   <button
                     type="button"
@@ -2742,9 +2876,6 @@ export default function App() {
                   >
                     <Building2 className="w-3.5 h-3.5 stroke-[2.5]" />
                     <span>Commercial</span>
-                    <span className="text-[10px] bg-black/40 px-1.5 py-0.5 rounded-full font-mono font-black text-white">
-                      {listings.filter(r => r.status === "Active" && getListingCategoryInfo(r).key === "commercial").length}
-                    </span>
                   </button>
                   <button
                     type="button"
@@ -2762,9 +2893,6 @@ export default function App() {
                   >
                     <GraduationCap className="w-3.5 h-3.5 stroke-[2.5]" />
                     <span>Student Accom.</span>
-                    <span className="text-[10px] bg-black/40 px-1.5 py-0.5 rounded-full font-mono font-black text-white">
-                      {listings.filter(r => r.status === "Active" && getListingCategoryInfo(r).key === "student").length}
-                    </span>
                   </button>
                 </div>
               </div>
@@ -3609,14 +3737,13 @@ export default function App() {
 
                                 {/* Subtle Public Property View Counter */}
                                 {!room.isSample && (
-                                  <div className="flex items-center justify-between text-[11px] text-slate-500 px-1">
+                                  <div className="flex items-center text-[11px] text-slate-500 px-1">
                                     <span className="inline-flex items-center gap-1.5 font-medium">
                                       <Eye className="w-3.5 h-3.5 text-slate-400" />
                                       <span>
                                         {(room.viewsCount ?? 0).toLocaleString()} {(room.viewsCount ?? 0) === 1 ? "view" : "views"}
                                       </span>
                                     </span>
-                                    <span className="text-[10px] font-mono text-slate-400">Listing #{room.id}</span>
                                   </div>
                                 )}
 
@@ -3714,7 +3841,6 @@ export default function App() {
                             <Flag className="w-3 h-3 shrink-0" />
                             <span>Report Listing</span>
                           </button>
-                          <span className="text-[10px] font-mono text-slate-400">#{room.id}</span>
                         </div>
 
                       </div>
@@ -3903,133 +4029,19 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Availability pulse reminder banner */}
-                            {/* Listing Freshness & Marketplace Integrity Banner */}
-              <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs">
-                <p className="text-xs text-slate-600 font-medium leading-relaxed">
-                  Listings remain active for 30 days. You can easily mark a property as rented, reactivate, or delete it anytime right here or via WhatsApp.
-                </p>
-              </div>
-
-              {/* Landlord Overall Portfolio Analytics Summary */}
-              <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-xs space-y-4">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="flex items-center gap-2">
-                    <div className="w-8 h-8 rounded-xl bg-[#052659]/10 text-[#052659] flex items-center justify-center">
-                      <BarChart3 className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <h3 className="text-sm sm:text-base font-bold text-slate-900 font-display">
-                        Property Analytics Overview
-                      </h3>
-                      <p className="text-[11px] text-slate-500">
-                        Live activity across your BunkBy properties (Africa/Harare time)
-                      </p>
-                    </div>
-                  </div>
-                  {isLoadingAnalytics && (
-                    <span className="text-[11px] font-mono text-slate-400">Refreshing metrics...</span>
-                  )}
-                </div>
-
-                {(() => {
-                  const summary = landlordAnalyticsSummary || {
-                    propertyCount: 0,
-                    totalViews: 0,
-                    websiteViews: 0,
-                    whatsappViews: 0,
-                    whatsappPendingDispatches: 0,
-                    whatsappFailedDispatches: 0,
-                    uniqueVisitors: 0,
-                    viewsToday: 0,
-                    websiteViewsToday: 0,
-                    whatsappViewsToday: 0,
-                    uniqueVisitorsToday: 0,
-                    views7d: 0,
-                    websiteViews7d: 0,
-                    whatsappViews7d: 0,
-                    uniqueVisitors7d: 0,
-                    views30d: 0,
-                    websiteViews30d: 0,
-                    whatsappViews30d: 0,
-                    uniqueVisitors30d: 0,
-                    whatsappClicks: 0,
-                    whatsappClicksToday: 0,
-                    whatsappClicks7d: 0,
-                    whatsappClicks30d: 0,
-                    phoneClicks: 0,
-                    phoneClicksToday: 0,
-                    phoneClicks7d: 0,
-                    phoneClicks30d: 0,
-                    shares: 0,
-                    sharesToday: 0,
-                    shares7d: 0,
-                    shares30d: 0,
-                  };
-                  return (
-                    <div className="grid grid-cols-2 sm:grid-cols-5 lg:grid-cols-10 gap-2.5">
-                      <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
-                        <span className="text-[10px] font-mono uppercase text-slate-400 block">Total Views</span>
-                        <span className="text-lg font-display font-black text-slate-900">{summary.totalViews.toLocaleString()}</span>
-                      </div>
-                      <div className="bg-sky-50/70 rounded-xl p-3 border border-sky-100">
-                        <span className="text-[10px] font-mono uppercase text-sky-700 block">Website Views</span>
-                        <span className="text-lg font-display font-black text-sky-900">{summary.websiteViews.toLocaleString()}</span>
-                      </div>
-                      <div className="bg-emerald-50/70 rounded-xl p-3 border border-emerald-100">
-                        <span className="text-[10px] font-mono uppercase text-emerald-700 block">WhatsApp Views</span>
-                        <span className="text-lg font-display font-black text-emerald-800">{summary.whatsappViews.toLocaleString()}</span>
-                        {(summary.whatsappPendingDispatches > 0 || summary.whatsappFailedDispatches > 0) && (
-                          <span className="text-[9px] text-emerald-700/80 block leading-tight mt-0.5">
-                            {summary.whatsappPendingDispatches > 0 ? `${summary.whatsappPendingDispatches} pending` : ""}
-                            {summary.whatsappPendingDispatches > 0 && summary.whatsappFailedDispatches > 0 ? " · " : ""}
-                            {summary.whatsappFailedDispatches > 0 ? `${summary.whatsappFailedDispatches} failed` : ""}
-                          </span>
-                        )}
-                      </div>
-                      <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
-                        <span className="text-[10px] font-mono uppercase text-slate-400 block">Unique Visitors</span>
-                        <span className="text-lg font-display font-black text-[#052659]">{summary.uniqueVisitors.toLocaleString()}</span>
-                      </div>
-                      <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
-                        <span className="text-[10px] font-mono uppercase text-slate-400 block">Today</span>
-                        <span className="text-lg font-display font-black text-slate-900">{summary.viewsToday.toLocaleString()}</span>
-                      </div>
-                      <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
-                        <span className="text-[10px] font-mono uppercase text-slate-400 block">Last 7 Days</span>
-                        <span className="text-lg font-display font-black text-slate-900">{summary.views7d.toLocaleString()}</span>
-                      </div>
-                      <div className="bg-slate-50 rounded-xl p-3 border border-slate-100">
-                        <span className="text-[10px] font-mono uppercase text-slate-400 block">Last 30 Days</span>
-                        <span className="text-lg font-display font-black text-slate-900">{summary.views30d.toLocaleString()}</span>
-                      </div>
-                      <div className="bg-emerald-50/70 rounded-xl p-3 border border-emerald-100">
-                        <span className="text-[10px] font-mono uppercase text-emerald-700 block">WhatsApp Clicks</span>
-                        <span className="text-lg font-display font-black text-emerald-800">{summary.whatsappClicks.toLocaleString()}</span>
-                      </div>
-                      <div className="bg-sky-50/70 rounded-xl p-3 border border-sky-100">
-                        <span className="text-[10px] font-mono uppercase text-sky-700 block">Phone Clicks</span>
-                        <span className="text-lg font-display font-black text-sky-900">{summary.phoneClicks.toLocaleString()}</span>
-                      </div>
-                      <div className="bg-orange-50/70 rounded-xl p-3 border border-orange-100">
-                        <span className="text-[10px] font-mono uppercase text-orange-700 block">Shares</span>
-                        <span className="text-lg font-display font-black text-orange-700">{summary.shares.toLocaleString()}</span>
-                      </div>
-                    </div>
-                  );
-                })()}
-              </div>
-
-              {/* Landlord portfolio list */}
+              {/* Landlord listings list */}
               <div>
                 <h3 className="text-base font-bold text-slate-900 mb-4 flex items-center gap-2 font-display">
-                  <span>Active Listings Portfolio</span>
+                  <span>Your Listings</span>
                   <span className="font-mono text-xs text-slate-400 bg-slate-100 py-0.5 px-2 rounded-full font-normal">
-                    {listings.filter(r => r.phone === userProfile.phone || r.landlordName === userProfile.name).length} Rooms Listed
+                    {landlordListings.length} Listed
                   </span>
+                  {(isLoadingLandlordListings || isLoadingAnalytics) && (
+                    <span className="text-[11px] font-mono text-slate-400">Syncing...</span>
+                  )}
                 </h3>
 
-                {listings.filter(r => r.phone === userProfile.phone || r.landlordName === userProfile.name).length === 0 ? (
+                {landlordListings.length === 0 ? (
                   <div className="bg-white border rounded-3xl p-12 text-center max-w-xl mx-auto space-y-4 shadow-sm">
                     <div className="w-16 h-16 bg-slate-50 rounded-full flex items-center justify-center mx-auto">
                       <Building className="w-8 h-8 text-slate-400" />
@@ -4050,42 +4062,56 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 sm:gap-5 lg:gap-6">
-                    {listings
-                      .filter(r => r.phone === userProfile.phone || r.landlordName === userProfile.name)
-                      .map((room) => {
+                    {landlordListings.map((room) => {
+                        const rawStatus = String(room.status || room.verification_status || "Active");
+                        const parsedExpMs = (() => {
+                          if (!room.expiryDate) return null;
+                          const s = String(room.expiryDate).trim();
+                          const ms = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(s)
+                            ? Date.parse(s.replace(" ", "T") + "Z")
+                            : Date.parse(s);
+                          return Number.isNaN(ms) ? null : ms;
+                        })();
                         const isExpired =
-                          room.status === "Expired" ||
-                          Boolean(room.expiryDate && new Date(room.expiryDate) < new Date());
-                        const daysLeft = room.expiryDate
-                          ? Math.ceil((new Date(room.expiryDate).getTime() - Date.now()) / (24 * 3600 * 1000))
-                          : null;
+                          rawStatus === "Expired" ||
+                          Boolean(room.isExpired) ||
+                          (rawStatus === "Active" && parsedExpMs !== null && parsedExpMs <= Date.now());
+                        const effectiveStatus = isExpired && rawStatus === "Active" ? "Expired" : rawStatus;
+                        const daysLeft =
+                          typeof room.daysLeft === "number"
+                            ? room.daysLeft
+                            : parsedExpMs !== null
+                              ? Math.max(0, Math.ceil((parsedExpMs - Date.now()) / (24 * 3600 * 1000)))
+                              : 30;
+                        const isModerationLocked = effectiveStatus === "Hidden" || effectiveStatus === "Removed";
+                        const isActiveListing =
+                          !isModerationLocked &&
+                          !isExpired &&
+                          (effectiveStatus === "Active" || effectiveStatus === "verified");
+                        const isDelisted = !isModerationLocked && !isActiveListing;
 
                         return (
                           <div 
                             key={room.id}
-                            className={`bg-white rounded-2xl overflow-hidden border transition-all flex flex-col relative ${room.status === "Delisted" || isExpired ? "border-slate-200 opacity-70" : "border-slate-200/80 shadow-md hover:shadow-lg"}`}
+                            className={`bg-white rounded-2xl overflow-hidden border transition-all flex flex-col relative ${isDelisted ? "border-slate-200 opacity-90" : "border-slate-200/80 shadow-md hover:shadow-lg"}`}
                           >
-                            {/* Status ribbon overlaid */}
+                            {/* Status ribbon overlaid (Active vs Delisted) */}
                             <div className="absolute top-3 left-3 z-10 flex flex-wrap gap-2">
-                              {room.status === "Hidden" ? (
+                              {effectiveStatus === "Hidden" ? (
                                 <span className="bg-amber-600 text-white font-semibold text-[9px] uppercase tracking-wider px-2 py-0.5 rounded-full shadow-sm">
                                   Hidden by Moderation
                                 </span>
-                              ) : room.status === "Removed" ? (
+                              ) : effectiveStatus === "Removed" ? (
                                 <span className="bg-red-600 text-white font-semibold text-[9px] uppercase tracking-wider px-2 py-0.5 rounded-full shadow-sm">
                                   Removed by Moderation
                                 </span>
-                              ) : room.status === "Delisted" ? (
-                                <span className="bg-slate-700 text-white font-semibold text-[9px] uppercase tracking-wider px-2 py-0.5 rounded-full shadow-sm">
-                                  Delisted (Rented)
-                                </span>
-                              ) : isExpired ? (
-                                <span className="bg-red-500 text-white font-semibold text-[9px] uppercase tracking-wider px-2 py-0.5 rounded-full shadow-sm">
-                                  Expired Listing
+                              ) : isActiveListing ? (
+                                <span className="bg-emerald-500 text-white font-semibold text-[9px] uppercase tracking-wider px-2 py-0.5 rounded-full shadow-sm">
+                                  Active
                                 </span>
                               ) : (
-                                <span className="bg-emerald-500 text-white font-semibold text-[9px] uppercase tracking-wider px-2 py-0.5 rounded-full shadow-sm">
-                                  Active Listing
+                                <span className="bg-slate-700 text-white font-semibold text-[9px] uppercase tracking-wider px-2 py-0.5 rounded-full shadow-sm">
+                                  Delisted
                                 </span>
                               )}
 
@@ -4138,30 +4164,32 @@ export default function App() {
                                   <MapPin className="w-3 h-3 text-orange-500" />
                                   <span>{room.city}, {room.suburb}</span>
                                 </p>
-                                {room.isPremium && room.expiryDate && (
-                                  <p className={`text-[11px] font-medium font-mono ${isExpired ? "text-red-500" : "text-amber-600 animate-pulse"}`}>
-                                    ⏳ {isExpired ? "Expired. Disappeared from tenant feed." : `30-Day Listing: ${daysLeft} days left.`}
+                                {isActiveListing ? (
+                                  <p className={`text-[11px] font-medium font-mono ${daysLeft <= 5 ? "text-amber-600" : "text-emerald-700"}`}>
+                                    ⏳ Active · {daysLeft} day(s) left in 30-day cycle
                                   </p>
-                                )}
+                                ) : effectiveStatus === "Rented" ? (
+                                  <p className="text-[11px] font-medium font-mono text-slate-600">
+                                    🏠 Delisted (Marked Rented) · Relist if available again
+                                  </p>
+                                ) : isDelisted ? (
+                                  <p className="text-[11px] font-medium font-mono text-red-600">
+                                    ⏳ Delisted — 30-day cycle ended
+                                  </p>
+                                ) : null}
                               </div>
 
-                              {/* Per-Property Analytics Breakdown */}
+                              {/* Per-Property All-Time Analytics */}
                               {(() => {
                                 const stats = landlordAnalyticsById[String(room.id)];
-                                const totalViews = stats?.totalViews ?? room.viewsCount ?? 0;
-                                const websiteViews = stats?.websiteViews ?? 0;
+                                const websiteViews = stats?.websiteViews ?? room.viewsCount ?? 0;
                                 const whatsappViews = stats?.whatsappViews ?? 0;
-                                const whatsappPending = stats?.whatsappPendingDispatches ?? 0;
-                                const whatsappFailed = stats?.whatsappFailedDispatches ?? 0;
                                 const uniqueVisitors = stats?.uniqueVisitors ?? 0;
-                                const viewsToday = stats?.viewsToday ?? 0;
-                                const views7d = stats?.views7d ?? 0;
-                                const views30d = stats?.views30d ?? 0;
                                 const whatsappClicks = stats?.whatsappClicks ?? 0;
                                 const phoneClicks = stats?.phoneClicks ?? 0;
                                 const shares = stats?.shares ?? 0;
                                 return (
-                                  <div className="bg-slate-50 rounded-xl p-3 border border-slate-200/80 space-y-2.5 text-xs">
+                                  <div className="bg-slate-50 rounded-xl p-3 border border-slate-200/80 space-y-2 text-xs">
                                     <div className="flex items-center justify-between">
                                       <span className="text-[10px] font-mono font-bold uppercase text-slate-500 flex items-center gap-1">
                                         <TrendingUp className="w-3.5 h-3.5 text-orange-500" />
@@ -4172,58 +4200,39 @@ export default function App() {
                                       </span>
                                     </div>
                                     <div className="grid grid-cols-3 gap-1.5 text-center">
-                                      <div className="bg-white rounded-lg p-1.5 border border-slate-100">
-                                        <span className="text-[9px] font-mono uppercase text-slate-400 block">Total Views</span>
-                                        <span className="font-bold text-slate-900">{totalViews}</span>
-                                      </div>
                                       <div className="bg-white rounded-lg p-1.5 border border-sky-100">
-                                        <span className="text-[9px] font-mono uppercase text-sky-700 block">Website Views</span>
+                                        <span className="text-[9px] font-mono uppercase text-sky-700 block">Web Views</span>
                                         <span className="font-bold text-sky-900">{websiteViews}</span>
                                       </div>
                                       <div className="bg-white rounded-lg p-1.5 border border-emerald-100">
-                                        <span className="text-[9px] font-mono uppercase text-emerald-700 block">WhatsApp Views</span>
+                                        <span className="text-[9px] font-mono uppercase text-emerald-700 block">WA Views</span>
                                         <span className="font-bold text-emerald-800">{whatsappViews}</span>
-                                        {(whatsappPending > 0 || whatsappFailed > 0) && (
-                                          <span className="text-[8px] text-emerald-700/80 block leading-tight">
-                                            {whatsappPending > 0 ? `${whatsappPending} pend` : ""}
-                                            {whatsappPending > 0 && whatsappFailed > 0 ? "·" : ""}
-                                            {whatsappFailed > 0 ? `${whatsappFailed} fail` : ""}
-                                          </span>
-                                        )}
                                       </div>
                                       <div className="bg-white rounded-lg p-1.5 border border-slate-100">
                                         <span className="text-[9px] font-mono uppercase text-slate-400 block">Visitors</span>
                                         <span className="font-bold text-[#052659]">{uniqueVisitors}</span>
                                       </div>
                                       <div className="bg-white rounded-lg p-1.5 border border-slate-100">
-                                        <span className="text-[9px] font-mono uppercase text-slate-400 block">Today</span>
-                                        <span className="font-bold text-slate-900">{viewsToday}</span>
+                                        <span className="text-[9px] font-mono uppercase text-emerald-700 block">WA Clicks</span>
+                                        <span className="font-bold text-emerald-700">{whatsappClicks}</span>
                                       </div>
                                       <div className="bg-white rounded-lg p-1.5 border border-slate-100">
-                                        <span className="text-[9px] font-mono uppercase text-slate-400 block">7 Days</span>
-                                        <span className="font-bold text-slate-900">{views7d}</span>
+                                        <span className="text-[9px] font-mono uppercase text-sky-700 block">Phone Clicks</span>
+                                        <span className="font-bold text-sky-800">{phoneClicks}</span>
                                       </div>
                                       <div className="bg-white rounded-lg p-1.5 border border-slate-100">
-                                        <span className="text-[9px] font-mono uppercase text-slate-400 block">30 Days</span>
-                                        <span className="font-bold text-slate-900">{views30d}</span>
-                                      </div>
-                                      <div className="bg-white rounded-lg p-1.5 border border-slate-100 col-span-2">
                                         <span className="text-[9px] font-mono uppercase text-slate-400 block">Shares</span>
                                         <span className="font-bold text-orange-600">{shares}</span>
                                       </div>
-                                    </div>
-                                    <div className="flex items-center justify-between text-[11px] pt-0.5 text-slate-600">
-                                      <span>WhatsApp Clicks: <strong className="text-emerald-700">{whatsappClicks}</strong></span>
-                                      <span>Phone Clicks: <strong className="text-sky-800">{phoneClicks}</strong></span>
                                     </div>
                                   </div>
                                 );
                               })()}
 
-                              {/* Quick controls including DELIST toggle and delete */}
+                              {/* Lifecycle & Management Controls */}
                               <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-1.5 flex-wrap">
                                 
-                                {room.status !== "Hidden" && room.status !== "Removed" && (
+                                {!isModerationLocked && (
                                   <button 
                                     onClick={() => {
                                       setNewRoomForm({
@@ -4261,25 +4270,38 @@ export default function App() {
                                       setIsEditing(room.id);
                                       setIsCreateModalOpen(true);
                                     }}
-                                    className="bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold px-3 py-1.5 rounded-lg transition-all cursor-pointer"
+                                    className="bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold px-2.5 py-1.5 rounded-lg transition-all cursor-pointer"
                                   >
                                     Edit details
                                   </button>
                                 )}
 
-                                {!isExpired && room.status !== "Hidden" && room.status !== "Removed" && room.status !== "Rented" && (
-                                  <button 
-                                    onClick={() => handleToggleDelist(room.id)}
-                                    className={`text-xs font-bold py-1.5 px-3 rounded-lg transition-all ${room.status === "Active" || room.status === "verified" ? "bg-orange-500 hover:bg-orange-600 text-white" : "bg-emerald-500 hover:bg-emerald-600 text-white"}`}
-                                    title={room.status === "Active" || room.status === "verified" ? "Mark this room as occupied to instantly remove from tenant directory" : "Activate room for listings"}
+                                {!isModerationLocked && effectiveStatus !== "Rented" && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleMarkRented(room)}
+                                    className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold py-1.5 px-2.5 rounded-lg transition-all cursor-pointer"
+                                    title="Mark property as rented to remove from public search"
                                   >
-                                    {room.status === "Active" || room.status === "verified" ? "Delist Room" : "Activate Room"}
+                                    Mark Rented
+                                  </button>
+                                )}
+
+                                {!isModerationLocked && isDelisted && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openRenewModal(room)}
+                                    className="inline-flex items-center gap-1 bg-[#052659] hover:bg-[#021024] text-white text-xs font-bold py-1.5 px-2.5 rounded-lg transition-all cursor-pointer"
+                                    title="Relist property for a fresh 30-day cycle"
+                                  >
+                                    <RotateCcw className="w-3 h-3" />
+                                    <span>Relist (30d)</span>
                                   </button>
                                 )}
 
                                 <button 
                                   onClick={() => handleDeleteListing(room.id, room.title)}
-                                  className="text-red-500 hover:text-red-700 p-1.5 rounded-lg hover:bg-red-50 transition-all shrink-0 cursor-pointer"
+                                  className="text-red-500 hover:text-red-700 p-1.5 rounded-lg hover:bg-red-50 transition-all shrink-0 cursor-pointer ml-auto"
                                   title="Permanently remove listing"
                                 >
                                   <Trash2 className="w-4 h-4" />
@@ -4296,20 +4318,14 @@ export default function App() {
               </div>
 
               {/* Instructions box */}
-              <div className="bg-white rounded-3xl p-6 border border-slate-200">
-                <h3 className="text-base font-bold text-slate-900 mb-3 flex items-center gap-1.5 font-display">
-                  <CheckCircle className="w-5 h-5 text-orange-500" />
-                  <span>Listing Lifecycle &amp; Availability Updates</span>
+              <div className="bg-white rounded-3xl p-5 border border-slate-200">
+                <h3 className="text-sm font-bold text-slate-900 mb-2 flex items-center gap-1.5 font-display">
+                  <CheckCircle className="w-4 h-4 text-orange-500" />
+                  <span>30-Day Listing Cycle</span>
                 </h3>
-                <p className="text-sm text-slate-500 leading-relaxed mb-4">
-                  To keep active listings current, published properties remain active for <strong>30 days</strong>. Landlords and hosts can renew, mark as occupied, or remove a listing anytime from this dashboard or directly in WhatsApp.
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Published listings stay active for <strong>30 days</strong> and are automatically delisted when the cycle ends. You can mark a property as rented or relist it for another 30 days here or via WhatsApp buttons.
                 </p>
-                <div className="bg-amber-50/60 rounded-xl p-3.5 border border-amber-200 font-mono text-xs">
-                  <p className="font-bold text-slate-800 mb-1">⚡ Direct Availability Check:</p>
-                  <div className="bg-white p-2.5 rounded-lg border border-slate-200 text-slate-700 text-xs font-sans leading-relaxed">
-                    Property seekers can tap <strong>&quot;Ask Host: Is this still available?&quot;</strong> on WhatsApp to confirm availability directly with the property owner or host.
-                  </div>
-                </div>
               </div>
 
             </div>
@@ -4916,6 +4932,9 @@ export default function App() {
                                 <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
                                   curStatus === "Hidden" ? "bg-amber-100 text-amber-800" :
                                   curStatus === "Removed" ? "bg-red-100 text-red-800" :
+                                  curStatus === "Inactive" ? "bg-amber-50 text-amber-700" :
+                                  curStatus === "Rented" ? "bg-indigo-100 text-indigo-800" :
+                                  curStatus === "Expired" ? "bg-red-50 text-red-700" :
                                   curStatus === "Delisted" ? "bg-slate-200 text-slate-700" :
                                   "bg-emerald-100 text-emerald-800"
                                 }`}>{curStatus}</span>
@@ -6554,6 +6573,106 @@ export default function App() {
             </div>
           );
         })()}
+        {/* Relist 30-Day Listing Confirmation Modal */}
+        {renewModal && (
+          <div className="fixed inset-0 z-55 bg-slate-950/75 flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.94, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.94, y: 10 }}
+              className="bg-white rounded-3xl max-w-md w-full border border-slate-200 shadow-2xl overflow-hidden"
+            >
+              <form onSubmit={handleConfirmRenew} className="p-6 space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="w-11 h-11 rounded-2xl bg-[#052659]/10 text-[#052659] flex items-center justify-center shrink-0">
+                      <RotateCcw className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-base font-display font-black text-slate-900">Relist Property for 30 Days</h3>
+                      <p className="text-[11px] text-slate-500">
+                        Preserves your property analytics and history
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRenewModal(null)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 space-y-2.5">
+                  <div className="text-xs font-extrabold text-slate-900 truncate">{renewModal.title}</div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-600 uppercase tracking-wide mb-1">
+                        Rent / Rate (USD)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        required
+                        value={renewModal.price}
+                        onChange={(e) => setRenewModal((prev) => prev ? { ...prev, price: Number(e.target.value) } : null)}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-800 focus:outline-none focus:border-orange-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-600 uppercase tracking-wide mb-1">
+                        Contact Phone
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={renewModal.phone}
+                        onChange={(e) => setRenewModal((prev) => prev ? { ...prev, phone: e.target.value } : null)}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-800 focus:outline-none focus:border-orange-500"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <label className="flex items-start gap-2.5 bg-emerald-50/70 border border-emerald-200 rounded-2xl p-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={renewModal.confirmAvailability && renewModal.confirmDetails}
+                    onChange={(e) =>
+                      setRenewModal((prev) =>
+                        prev
+                          ? { ...prev, confirmAvailability: e.target.checked, confirmDetails: e.target.checked }
+                          : null
+                      )
+                    }
+                    className="mt-0.5 accent-emerald-600"
+                  />
+                  <span className="text-xs text-slate-700 font-medium leading-relaxed">
+                    I confirm this property is still available and the details above are accurate.
+                  </span>
+                </label>
+
+                <div className="flex gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setRenewModal(null)}
+                    className="w-1/3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-2.5 rounded-xl text-xs cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isRenewing || !renewModal.confirmAvailability || !renewModal.confirmDetails}
+                    className="w-2/3 bg-[#052659] hover:bg-[#021024] disabled:bg-slate-300 text-white font-bold py-2.5 rounded-xl text-xs shadow-sm cursor-pointer"
+                  >
+                    {isRenewing ? "Relisting..." : "Relist for 30 Days"}
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </div>
+        )}
       </AnimatePresence>
 
       {/* Floating WhatsApp Assistant Button (disappears at once 2 seconds after initial appearance) */}
