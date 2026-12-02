@@ -36,7 +36,6 @@ import {
   createD1AnalyticsAdapter,
   deriveWhatsAppVisitorId,
   ensureWhatsAppOutboundDispatchesTable,
-  formatWhatsAppPortfolioReport,
   formatWhatsAppPropertyReport,
   getLandlordAnalytics,
   getPublicListingViewCounts,
@@ -63,6 +62,14 @@ import {
   type HardenedSearchResult,
   type UnifiedSearchFilters,
 } from "../../shared/listingSearch";
+import {
+  computeInitialListingLifecycle,
+  computeListingLifecycleSnapshot,
+  deactivateListingLifecycle,
+  ensureListingLifecycleColumns,
+  reactivateListingLifecycle,
+  renewListingLifecycle,
+} from "../../shared/listingLifecycle";
 
 const SEARCH_PAGE_SIZE = DEFAULT_WHATSAPP_SEARCH_PAGE_SIZE;
 
@@ -76,7 +83,6 @@ interface Env {
   META_APP_SECRET?: string;
   REPORT_HASH_SECRET?: string;
   SESSION_SEALING_SECRET?: string;
-  SESSION_SEALING_PREVIOUS_SECRETS?: string;
 }
 
 interface ParsedMessage {
@@ -1418,7 +1424,6 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
   const { primarySecret: sealingSecret, fallbackSecrets: fallbackSealingSecrets } =
     resolveSessionSealingConfig({
       sessionSealingSecret: env.SESSION_SEALING_SECRET,
-      previousSealingSecrets: env.SESSION_SEALING_PREVIOUS_SECRETS,
       reportHashSecret: env.REPORT_HASH_SECRET,
       whatsappAppSecret: env.WHATSAPP_APP_SECRET,
       metaAppSecret: env.META_APP_SECRET,
@@ -1712,76 +1717,46 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
   ) => {
     if (analyticsCmd.kind === "PROPERTY_HELP") {
       replyText =
-        `📊 *BunkBy Property Analytics*\n\n` +
-        `To view analytics for a specific listing, reply:\n` +
+        `📊 *BunkBy Property Report*\n\n` +
+        `To view all-time stats for a property, reply:\n` +
         `• *PROPERTY STATS [ID]* (e.g. *PROPERTY STATS 12*)\n\n` +
-        `Or check your overall performance:\n` +
-        `• *MY STATS*\n` +
-        `• *TODAY STATS*\n` +
-        `• *WEEKLY REPORT*\n` +
-        `• *MONTHLY REPORT*`;
+        `Reply *MY LISTINGS* to see your properties and their IDs.`;
       buttonsToSend = [
-        { id: "CMD_MY_STATS", title: "📊 My Stats" },
-        { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
+        { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+        { id: "CMD_LIST", title: "🏡 Post Property" }
       ];
       actionTaken = "ANALYTICS_HELP";
       return;
     }
 
-    if (analyticsCmd.kind === "PROPERTY") {
-      const result = await getLandlordAnalytics(analyticsDb, {
-        requesterId,
-        isAdmin,
-        filterListingId: analyticsCmd.listingId,
-      });
-
-      if (result.notFound) {
-        replyText = `⚠️ Property #${analyticsCmd.listingId} was not found.\n\nReply *MY LISTINGS* to view your properties and their IDs.`;
-        buttonsToSend = [
-          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
-          { id: "CMD_MY_STATS", title: "📊 My Stats" }
-        ];
-        actionTaken = "ANALYTICS_NOT_FOUND";
-      } else if (result.forbidden || result.properties.length === 0) {
-        replyText =
-          `⛔ *Access Denied*\n\n` +
-          `You can only view analytics for properties owned by your BunkBy landlord account.\n\n` +
-          `Reply *MY STATS* or *MY LISTINGS* to check your own properties.`;
-        buttonsToSend = [
-          { id: "CMD_MY_STATS", title: "📊 My Stats" },
-          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
-        ];
-        actionTaken = "ANALYTICS_FORBIDDEN";
-      } else {
-        replyText = formatWhatsAppPropertyReport(result.properties[0], "ALL");
-        buttonsToSend = [
-          { id: "CMD_MY_STATS", title: "📊 Portfolio Stats" },
-          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
-        ];
-        actionTaken = "ANALYTICS_PROPERTY_REPORT";
-      }
-      return;
-    }
-
-    const focus =
-      analyticsCmd.kind === "TODAY"
-        ? "TODAY"
-        : analyticsCmd.kind === "WEEKLY"
-        ? "WEEKLY"
-        : analyticsCmd.kind === "MONTHLY"
-        ? "MONTHLY"
-        : "ALL";
     const result = await getLandlordAnalytics(analyticsDb, {
       requesterId,
       isAdmin,
+      filterListingId: analyticsCmd.listingId,
     });
-    replyText = formatWhatsAppPortfolioReport(result, focus);
-    buttonsToSend = [
-      { id: "CMD_TODAY_STATS", title: "📅 Today Stats" },
-      { id: "CMD_WEEKLY_REPORT", title: "📈 Weekly Report" },
-      { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
-    ];
-    actionTaken = `ANALYTICS_${focus}_REPORT`;
+
+    if (result.notFound) {
+      replyText = `⚠️ Property #${analyticsCmd.listingId} was not found.\n\nReply *MY LISTINGS* to view your properties and their IDs.`;
+      buttonsToSend = [
+        { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
+      ];
+      actionTaken = "ANALYTICS_NOT_FOUND";
+    } else if (result.forbidden || result.properties.length === 0) {
+      replyText =
+        `⛔ *Access Denied*\n\n` +
+        `You can only view analytics for properties owned by your BunkBy landlord account.\n\n` +
+        `Reply *MY LISTINGS* to check your own properties.`;
+      buttonsToSend = [
+        { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
+      ];
+      actionTaken = "ANALYTICS_FORBIDDEN";
+    } else {
+      replyText = formatWhatsAppPropertyReport(result.properties[0]);
+      buttonsToSend = [
+        { id: "CMD_MY_LISTINGS", title: "📋 My Listings" }
+      ];
+      actionTaken = "ANALYTICS_PROPERTY_REPORT";
+    }
   };
 
   const startListingFlowForLandlord = async (landlordId: number, landlordName: string) => {
@@ -1812,6 +1787,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     cmdText: string,
     cmdPayload?: string
   ) => {
+    await ensureListingLifecycleColumns(dbAdapter);
     const cmdLower = cmdText.toLowerCase().trim();
     const candidates = Array.from(
       new Set([landlordId, ...getLandlordPhoneIdCandidates(phone)])
@@ -1819,6 +1795,303 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     const idPlaceholders = candidates.map(() => "?").join(", ");
     const last9 = phone.replace(/\D/g, "").slice(-9);
 
+    const findOwnedListing = async (targetId: number) => {
+      return env.DB.prepare(`
+        SELECT * FROM listings
+        WHERE id = ?
+          AND (
+            landlord_id IN (${idPlaceholders}) OR
+            (landlord_id IS NULL AND (contact_phone = ? OR contact_phone LIKE ? OR contact_phone LIKE ?))
+          )
+      `).bind(targetId, ...candidates, phone, `%${last9}%`, `%${phone}%`).first();
+    };
+
+    const resolveEffectiveRequesterId = (listing: any): number => {
+      if (listing?.landlord_id !== null && listing?.landlord_id !== undefined) {
+        const lid = Number(listing.landlord_id);
+        if (candidates.includes(lid)) return lid;
+      }
+      return landlordId;
+    };
+
+    // 0. Select a specific property from Interactive List (button-first management card)
+    const managePropMatch = cmdPayload?.match(/^CMD_MANAGE_PROP_(\d+)$/);
+    if (managePropMatch) {
+      const targetId = Number(managePropMatch[1]);
+      const item = await findOwnedListing(targetId);
+      if (!item) {
+        replyText = `⚠️ Listing #${targetId} was not found under your landlord account.`;
+        buttonsToSend = [{ id: "CMD_MY_LISTINGS", title: "📋 My Listings" }];
+        actionTaken = "MY_LISTINGS_PROP_NOT_FOUND";
+        return;
+      }
+
+      const snap = computeListingLifecycleSnapshot(item);
+      const viewCounts = await getPublicListingViewCounts(analyticsDb, [targetId]);
+      const views = viewCounts[String(targetId)] || 0;
+      const isModLocked = snap.status === "Hidden" || snap.status === "Removed";
+      const statusLabel = isModLocked
+        ? "Removed by Moderation"
+        : snap.status === "Active"
+          ? `Active (${snap.daysLeft}d left)`
+          : snap.status === "Rented"
+            ? "Delisted (Marked Rented)"
+            : "Delisted (30-day cycle ended)";
+
+      replyText =
+        `🏡 *#${item.id}: ${item.title}*\n` +
+        `• *Status:* ${statusLabel}\n` +
+        `• *Location:* ${item.suburb}${item.city ? `, ${item.city}` : ""}\n` +
+        `• *Rate:* $${item.price}/${item.rent_cycle || "Month"}\n` +
+        `• *All-Time Views:* ${views}`;
+
+      buttonsToSend = isModLocked
+        ? [
+            { id: `CMD_PROPERTY_STATS_${targetId}`, title: "📊 Property Stats" },
+            { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+          ]
+        : snap.status === "Active"
+          ? [
+              { id: `CMD_RENTED_${targetId}`, title: "🏠 Mark Rented" },
+              { id: `CMD_PROPERTY_STATS_${targetId}`, title: "📊 Property Stats" },
+              { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+            ]
+          : snap.status === "Rented"
+            ? [
+                { id: `CMD_RENEW_${targetId}`, title: "🔄 Relist 30 Days" },
+                { id: `CMD_PROPERTY_STATS_${targetId}`, title: "📊 Property Stats" },
+                { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+              ]
+            : [
+                { id: `CMD_RENEW_${targetId}`, title: "🔄 Relist 30 Days" },
+                { id: `CMD_RENTED_${targetId}`, title: "🏠 Mark Rented" },
+                { id: `CMD_PROPERTY_STATS_${targetId}`, title: "📊 Property Stats" },
+              ];
+
+      actionTaken = "MY_LISTINGS_PROPERTY_CARD";
+      return;
+    }
+
+    // 1. Legacy Deactivate / Pause (kept for backward compatibility)
+    const deactivatePayloadMatch = cmdPayload?.match(/^CMD_DEACTIVATE_(\d+)$/);
+    const deactivateTextMatch = cmdLower.match(/^(?:deactivate|pause)\s+(\d+)$/);
+    if (deactivatePayloadMatch || deactivateTextMatch) {
+      const targetId = Number(deactivatePayloadMatch ? deactivatePayloadMatch[1] : deactivateTextMatch![1]);
+      const owned = await findOwnedListing(targetId);
+      if (!owned) {
+        replyText = `⚠️ Listing #${targetId} was not found under your landlord account.\n\nReply *my listings* to view your properties.`;
+        actionTaken = "DEACTIVATE_NOT_FOUND";
+        return;
+      }
+      const res = await deactivateListingLifecycle(dbAdapter, {
+        listingId: targetId,
+        requesterId: resolveEffectiveRequesterId(owned),
+        isAdmin: false,
+        targetStatus: "Inactive",
+      });
+      if (!res.ok) {
+        replyText = `⚠️ ${res.error || "Unable to delist property."}`;
+        actionTaken = "DEACTIVATE_REJECTED";
+        return;
+      }
+      replyText =
+        `✅ *Listing #${targetId} Delisted*\n\n` +
+        `It is now removed from tenant search while keeping your photos, details, and analytics.`;
+      buttonsToSend = [
+        { id: `CMD_RENEW_${targetId}`, title: "🔄 Relist 30 Days" },
+        { id: `CMD_RENTED_${targetId}`, title: "🏠 Mark Rented" },
+        { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+      ];
+      actionTaken = "LISTING_DEACTIVATED";
+      return;
+    }
+
+    // 2. Mark Rented / Occupied
+    const rentedPayloadMatch = cmdPayload?.match(/^CMD_RENTED_(\d+)$/);
+    const rentedTextMatch = cmdLower.match(/^(?:rented|occupied)\s+(\d+)$/);
+    if (rentedPayloadMatch || rentedTextMatch) {
+      const targetId = Number(rentedPayloadMatch ? rentedPayloadMatch[1] : rentedTextMatch![1]);
+      const owned = await findOwnedListing(targetId);
+      if (!owned) {
+        replyText = `⚠️ Listing #${targetId} was not found under your landlord account.`;
+        actionTaken = "RENTED_NOT_FOUND";
+        return;
+      }
+      const res = await deactivateListingLifecycle(dbAdapter, {
+        listingId: targetId,
+        requesterId: resolveEffectiveRequesterId(owned),
+        isAdmin: false,
+        targetStatus: "Rented",
+      });
+      if (!res.ok) {
+        replyText = `⚠️ ${res.error || "Unable to mark listing as rented."}`;
+        actionTaken = "RENTED_REJECTED";
+        return;
+      }
+      replyText =
+        `🏠 *Listing #${targetId} Marked as Rented*\n\n` +
+        `It has been removed from public tenant search while keeping your details and analytics.\n` +
+        `If it becomes available again later, tap *Relist 30 Days* below:`;
+      buttonsToSend = [
+        { id: `CMD_RENEW_${targetId}`, title: "🔄 Relist 30 Days" },
+        { id: `CMD_PROPERTY_STATS_${targetId}`, title: "📊 Property Stats" },
+        { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+      ];
+      actionTaken = "LISTING_MARKED_RENTED";
+      return;
+    }
+
+    // 3a. Reactivate Confirmation Execution
+    const reactivateConfirmMatch = cmdPayload?.match(/^REACTIVATE_CONFIRM_(\d+)$/);
+    if (reactivateConfirmMatch) {
+      const targetId = Number(reactivateConfirmMatch[1]);
+      const owned = await findOwnedListing(targetId);
+      if (!owned) {
+        replyText = `⚠️ Listing #${targetId} was not found under your landlord account.`;
+        actionTaken = "REACTIVATE_NOT_FOUND";
+        return;
+      }
+      const res = await reactivateListingLifecycle(dbAdapter, {
+        listingId: targetId,
+        requesterId: resolveEffectiveRequesterId(owned),
+        isAdmin: false,
+        confirmAvailability: true,
+      });
+      if (!res.ok) {
+        replyText = `⚠️ ${res.error || "Unable to reactivate listing."}`;
+        buttonsToSend = [
+          { id: `CMD_RENEW_${targetId}`, title: "🔄 Renew 30 Days" },
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+        ];
+        actionTaken = "REACTIVATE_REJECTED";
+        return;
+      }
+      const daysLeft = res.lifecycle?.daysLeft ?? 30;
+      replyText =
+        `✅ *Listing #${targetId} Reactivated!*\n\n` +
+        `Thank you for confirming availability. Your property is live again in website and WhatsApp searches with *${daysLeft} day(s)* remaining.`;
+      buttonsToSend = [
+        { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+        { id: `CMD_DEACTIVATE_${targetId}`, title: "⏸️ Pause Listing" },
+        { id: `CMD_PROPERTY_STATS_${targetId}`, title: "📊 Property Stats" },
+      ];
+      actionTaken = "LISTING_REACTIVATED";
+      return;
+    }
+
+    // 3b. Reactivate Confirmation Prompt
+    const reactivatePayloadMatch = cmdPayload?.match(/^CMD_REACTIVATE_(\d+)$/);
+    const reactivateTextMatch = cmdLower.match(/^reactivate\s+(\d+)$/);
+    if (reactivatePayloadMatch || reactivateTextMatch) {
+      const targetId = Number(reactivatePayloadMatch ? reactivatePayloadMatch[1] : reactivateTextMatch![1]);
+      const target = await findOwnedListing(targetId);
+      if (!target) {
+        replyText = `⚠️ Listing #${targetId} was not found under your landlord account.`;
+        actionTaken = "REACTIVATE_NOT_FOUND";
+        return;
+      }
+      const snap = computeListingLifecycleSnapshot(target);
+      if (snap.status === "Hidden" || snap.status === "Removed") {
+        replyText = `🔒 Listing #${targetId} is currently *${snap.status}* by BunkBy moderation and cannot be reactivated.`;
+        actionTaken = "REACTIVATE_MODERATION_BLOCKED";
+        return;
+      }
+      if (snap.status === "Rented" || snap.status === "Expired" || snap.remainingActiveMs <= 0) {
+        replyText = `⏳ Listing #${targetId} is *${snap.status}* (${snap.daysLeft} days left). Please renew it to confirm availability and start a fresh 30-day period.`;
+        buttonsToSend = [
+          { id: `CMD_RENEW_${targetId}`, title: "🔄 Renew 30 Days" },
+          { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+        ];
+        actionTaken = "REACTIVATE_REQUIRES_RENEWAL";
+        return;
+      }
+      replyText =
+        `▶️ *Confirm Availability to Reactivate #${target.id}*\n\n` +
+        `"${target.title}" (${target.suburb}) — $${target.price}/${target.rent_cycle || "Month"}\n` +
+        `⏳ Saved time remaining: *${snap.daysLeft} day(s)*\n\n` +
+        `Please confirm this property is still available to tenants before going live again:`;
+      buttonsToSend = [
+        { id: `REACTIVATE_CONFIRM_${target.id}`, title: "✅ Yes, Available" },
+        { id: "CMD_MY_LISTINGS", title: "❌ Cancel" },
+      ];
+      actionTaken = "REACTIVATE_CONFIRMATION_PROMPT";
+      return;
+    }
+
+    // 4a. Renew Execution (button confirm OR `renew <id> price <amount>`)
+    const renewConfirmMatch = cmdPayload?.match(/^RENEW_CONFIRM_(\d+)$/);
+    const renewWithPriceMatch = cmdLower.match(/^renew\s+(\d+)\s+price\s+(\d+(?:\.\d+)?)$/);
+    if (renewConfirmMatch || renewWithPriceMatch) {
+      const targetId = Number(renewConfirmMatch ? renewConfirmMatch[1] : renewWithPriceMatch![1]);
+      const owned = await findOwnedListing(targetId);
+      if (!owned) {
+        replyText = `⚠️ Listing #${targetId} was not found under your landlord account.`;
+        actionTaken = "RENEW_NOT_FOUND";
+        return;
+      }
+      const updatedPrice = renewWithPriceMatch ? Number(renewWithPriceMatch[2]) : undefined;
+      const res = await renewListingLifecycle(dbAdapter, {
+        listingId: targetId,
+        requesterId: resolveEffectiveRequesterId(owned),
+        isAdmin: false,
+        confirmAvailability: true,
+        confirmDetails: true,
+        updates: updatedPrice !== undefined ? { price: updatedPrice } : undefined,
+      });
+      if (!res.ok) {
+        replyText = `⚠️ ${res.error || "Unable to renew listing."}`;
+        actionTaken = "RENEW_REJECTED";
+        return;
+      }
+      const snap = res.lifecycle!;
+      replyText =
+        `🔄 *Listing #${targetId} Relisted for 30 Days!*\n\n` +
+        `• *Title:* ${owned.title}\n` +
+        `• *Rate:* $${updatedPrice !== undefined ? updatedPrice : owned.price}/${owned.rent_cycle || "Month"}\n` +
+        `• *Active Until:* ${snap.expiryDate} UTC\n\n` +
+        `Your listing is live again and all historical analytics remain preserved.`;
+      buttonsToSend = [
+        { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
+        { id: `CMD_PROPERTY_STATS_${targetId}`, title: "📊 Property Stats" },
+      ];
+      actionTaken = "LISTING_RENEWED";
+      return;
+    }
+
+    // 4b. Relist Confirmation & Details Review Prompt
+    const renewPayloadMatch = cmdPayload?.match(/^CMD_RENEW_(\d+)$/);
+    const renewTextMatch = cmdLower.match(/^(?:renew|relist)\s+(\d+)$/);
+    if (renewPayloadMatch || renewTextMatch) {
+      const targetId = Number(renewPayloadMatch ? renewPayloadMatch[1] : renewTextMatch![1]);
+      const target = await findOwnedListing(targetId);
+      if (!target) {
+        replyText = `⚠️ Listing #${targetId} was not found under your landlord account.`;
+        actionTaken = "RENEW_NOT_FOUND";
+        return;
+      }
+      const snap = computeListingLifecycleSnapshot(target);
+      if (snap.status === "Hidden" || snap.status === "Removed") {
+        replyText = `🔒 Listing #${targetId} is currently *${snap.status}* by BunkBy moderation and cannot be relisted.`;
+        actionTaken = "RENEW_MODERATION_BLOCKED";
+        return;
+      }
+      replyText =
+        `🔄 *Relist #${target.id} for 30 Days*\n\n` +
+        `• *Property:* ${target.title}\n` +
+        `• *Location:* ${target.suburb}${target.city ? `, ${target.city}` : ""}\n` +
+        `• *Rate:* $${target.price}/${target.rent_cycle || "Month"}\n` +
+        `• *Contact:* ${target.contact_phone || phone}\n\n` +
+        `Tap *Confirm & Relist* if the property is still available and details are accurate:`;
+      buttonsToSend = [
+        { id: `RENEW_CONFIRM_${target.id}`, title: "✅ Confirm & Relist" },
+        { id: `CMD_RENTED_${target.id}`, title: "🏠 Mark Rented" },
+        { id: "CMD_MY_LISTINGS", title: "❌ Cancel" },
+      ];
+      actionTaken = "RENEW_CONFIRMATION_PROMPT";
+      return;
+    }
+
+    // 5. Delist / Delete confirmation & prompt
     const confirmMatch = cmdPayload?.match(/^DEL_CONFIRM_(\d+)$/);
     const promptMatch = cmdPayload?.match(/^DEL_PROMPT_(\d+)$/);
     const textIdMatch = cmdLower.match(/^(?:delete|del|remove)\s+(\d+)$/);
@@ -1827,7 +2100,8 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       const delId = confirmMatch[1];
       await env.DB.prepare(`
         UPDATE listings
-        SET verification_status = 'Delisted'
+        SET verification_status = 'Delisted',
+            expiry_date = NULL
         WHERE id = ?
           AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')
           AND (
@@ -1836,7 +2110,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
           )
       `).bind(delId, ...candidates, phone, `%${last9}%`, `%${phone}%`).run();
 
-      replyText = `🗑️ *Listing #${delId} has been successfully deleted!*\n\nIt has been removed from BunkBy searches and the website.`;
+      replyText = `🗑️ *Listing #${delId} has been successfully delisted!*\n\nIt has been removed from BunkBy searches and the website.`;
       buttonsToSend = [
         { id: "CMD_MY_LISTINGS", title: "📋 My Listings" },
         { id: "CMD_LIST", title: "🏡 Create a Listing" },
@@ -1850,8 +2124,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       const targetId = promptMatch ? promptMatch[1] : textIdMatch![1];
       const targetListing = await env.DB.prepare(`
         SELECT id, title, suburb FROM listings
-        WHERE id = ? AND verification_status != 'Delisted'
-          AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')
+        WHERE id = ? AND COALESCE(verification_status, 'Active') NOT IN ('Delisted', 'Hidden', 'Removed')
           AND (
             landlord_id IN (${idPlaceholders}) OR
             (landlord_id IS NULL AND (contact_phone = ? OR contact_phone LIKE ? OR contact_phone LIKE ?))
@@ -1859,12 +2132,12 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       `).bind(targetId, ...candidates, phone, `%${last9}%`, `%${phone}%`).first();
 
       if (!targetListing) {
-        replyText = `⚠️ Listing #${targetId} was not found under your landlord account.\n\nReply *my listings* to view your active properties.`;
+        replyText = `⚠️ Listing #${targetId} was not found under your landlord account.\n\nReply *my listings* to view your properties.`;
         actionTaken = "DELETE_NOT_FOUND";
       } else {
-        replyText = `⚠️ *Confirm Deletion of Listing #${targetListing.id}*\n\n"${targetListing.title}" in ${targetListing.suburb}\n\nAre you sure you want to delete this listing? It will be removed immediately.`;
+        replyText = `⚠️ *Confirm Delisting of Listing #${targetListing.id}*\n\n"${targetListing.title}" in ${targetListing.suburb}\n\nAre you sure you want to delist this listing? It will be removed from public search immediately.`;
         buttonsToSend = [
-          { id: `DEL_CONFIRM_${targetListing.id}`, title: "🗑️ Yes, Delete" },
+          { id: `DEL_CONFIRM_${targetListing.id}`, title: "🗑️ Yes, Delist" },
           { id: "CMD_MY_LISTINGS", title: "❌ Cancel / Keep" }
         ];
         actionTaken = "DELETE_CONFIRMATION_PROMPT";
@@ -1872,15 +2145,16 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       return;
     }
 
+    // 6. Button-first My Listings view (Active vs Delisted after 30 days)
     const myProperties = await env.DB.prepare(`
-      SELECT id, title, suburb, price, rent_cycle, property_type
+      SELECT id, title, suburb, price, rent_cycle, property_type, verification_status,
+             created_at, published_at, expiry_date, remaining_active_ms,
+             paused_at, renewal_count, expired_at
       FROM listings
-      WHERE verification_status != 'Delisted'
-        AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed')
-        AND (
-          landlord_id IN (${idPlaceholders}) OR
-          (landlord_id IS NULL AND (contact_phone = ? OR contact_phone LIKE ?))
-        )
+      WHERE (
+        landlord_id IN (${idPlaceholders}) OR
+        (landlord_id IS NULL AND (contact_phone = ? OR contact_phone LIKE ?))
+      )
       ORDER BY id DESC LIMIT 10
     `).bind(...candidates, phone, `%${last9}%`).all();
 
@@ -1892,8 +2166,15 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       ? await getPublicListingViewCounts(analyticsDb, itemIds)
       : {};
 
+    const getSimpleStatusLabel = (snap: ReturnType<typeof computeListingLifecycleSnapshot>) => {
+      if (snap.status === "Hidden" || snap.status === "Removed") return "Removed by Moderation";
+      if (snap.status === "Active") return `Active · ${snap.daysLeft}d left`;
+      if (snap.status === "Rented") return "Delisted (Rented)";
+      return "Delisted (30d ended)";
+    };
+
     if (items.length === 0) {
-      replyText = `📋 *You currently have no active listings on BunkBy.*\n\nWould you like to list a property?`;
+      replyText = `📋 *You currently have no listings on BunkBy.*\n\nWould you like to list a property?`;
       buttonsToSend = [
         { id: "CMD_LIST", title: "🏡 Create a Listing" },
         { id: "CMD_SEARCH", title: "🔍 Search Stays" }
@@ -1902,33 +2183,63 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
     } else if (items.length === 1) {
       const single = items[0] as any;
       const views = viewCounts[String(single.id)] || 0;
-      replyText = `📋 *Your Active BunkBy Listing:*\n\n` +
-        `• *#${single.id}:* ${single.title}\n` +
+      const snap = computeListingLifecycleSnapshot(single);
+      const isModLocked = snap.status === "Hidden" || snap.status === "Removed";
+      const statusDetail = getSimpleStatusLabel(snap);
+
+      replyText = `📋 *Your BunkBy Listing:*\n\n` +
+        `• *#${single.id}:* ${single.title} [${statusDetail}]\n` +
         `• *Location:* ${single.suburb}\n` +
         `• *Rate:* $${single.price}/${single.rent_cycle || "month"}\n` +
-        `• *Views:* ${views}\n\n` +
-        `Reply *PROPERTY STATS ${single.id}* for full analytics, or *delete ${single.id}* to remove:`;
-      buttonsToSend = [
-        { id: `CMD_PROPERTY_STATS_${single.id}`, title: "📊 Property Stats" },
-        { id: `DEL_PROMPT_${single.id}`, title: `🗑️ Delete #${single.id}` },
-        { id: "CMD_LIST", title: "🏡 Add Another" }
-      ];
+        `• *All-Time Views:* ${views}`;
+      buttonsToSend = isModLocked
+        ? [
+            { id: `CMD_PROPERTY_STATS_${single.id}`, title: "📊 Property Stats" },
+            { id: "CMD_LIST", title: "🏡 Add Another" }
+          ]
+        : snap.status === "Active"
+          ? [
+              { id: `CMD_RENTED_${single.id}`, title: "🏠 Mark Rented" },
+              { id: `CMD_PROPERTY_STATS_${single.id}`, title: "📊 Property Stats" },
+              { id: "CMD_LIST", title: "🏡 Add Another" }
+            ]
+          : snap.status === "Rented"
+            ? [
+                { id: `CMD_RENEW_${single.id}`, title: "🔄 Relist 30 Days" },
+                { id: `CMD_PROPERTY_STATS_${single.id}`, title: "📊 Property Stats" },
+                { id: "CMD_LIST", title: "🏡 Add Another" }
+              ]
+            : [
+                { id: `CMD_RENEW_${single.id}`, title: "🔄 Relist 30 Days" },
+                { id: `CMD_RENTED_${single.id}`, title: "🏠 Mark Rented" },
+                { id: `CMD_PROPERTY_STATS_${single.id}`, title: "📊 Property Stats" }
+              ];
       actionTaken = "MY_LISTINGS_SINGLE";
     } else {
-      let listSummary = `📋 *Your Active BunkBy Listings (${items.length}):*\n\n`;
-      for (const item of items as any[]) {
+      let listSummary = `📋 *Your BunkBy Listings (${items.length}):*\n\n`;
+      const listRows = (items as any[]).slice(0, 10).map((item) => {
         const views = viewCounts[String(item.id)] || 0;
-        listSummary += `• *#${item.id}*: ${item.title} (${item.suburb}) - $${item.price} · ${views} views\n  _Reply *PROPERTY STATS ${item.id}* or *delete ${item.id}*_\n\n`;
-      }
-      listSummary += `Reply *MY STATS* for your portfolio analytics, or tap below:`;
+        const snap = computeListingLifecycleSnapshot(item);
+        const statusDetail = getSimpleStatusLabel(snap);
+        listSummary += `• *#${item.id}* [${statusDetail}]: ${item.title} (${item.suburb}) - $${item.price} · ${views} views\n`;
+        return {
+          id: `CMD_MANAGE_PROP_${item.id}`,
+          title: `#${item.id} ${String(item.title || "Property")}`.slice(0, 24),
+          description: `${statusDetail} · ${item.suburb} · $${item.price}`.slice(0, 72),
+        };
+      });
+      listSummary += `\nTap *Manage Property* below to Relist, Mark Rented, or view Stats:`;
       replyText = listSummary;
-
-      const firstItem = items[0] as any;
-      buttonsToSend = [
-        { id: "CMD_MY_STATS", title: "📊 My Stats" },
-        { id: `DEL_PROMPT_${firstItem.id}`, title: `🗑️ Delete #${firstItem.id}` },
-        { id: "CMD_LIST", title: "🏡 Add Listing" }
-      ];
+      listToSend = {
+        header: "Your BunkBy Listings",
+        button: "Manage Property",
+        sections: [
+          {
+            title: "Select a Property",
+            rows: listRows,
+          },
+        ],
+      };
       actionTaken = "MY_LISTINGS_MULTIPLE";
     }
   };
@@ -2034,7 +2345,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       }
       replyText =
         `🔓 *You have been logged out of your BunkBy landlord session on WhatsApp.*\n\n` +
-        `You can continue searching stays anytime. Send *LIST*, *MY LISTINGS*, or *MY STATS* whenever you want to sign back in with your PIN.`;
+        `You can continue searching stays anytime. Send *LIST* or *MY LISTINGS* whenever you want to sign back in with your PIN.`;
       buttonsToSend = [
         { id: "CMD_SEARCH", title: "🔍 Search Stays" },
         { id: "CMD_LIST", title: "🏡 Post Property" }
@@ -2085,7 +2396,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
         `🌍 *What would you like to do today?*\n` +
         `🔍 *Find Accommodation:* Tap *Search Stays* or send a location (e.g. _"cottage in Avondale under $250"_)\n` +
         `🏡 *List a Property:* Tap *Post Property* or send *LIST*\n` +
-        `📋 *Account & Analytics:* Tap *My Listings* or send *MY STATS*\n` +
+        `📋 *My Properties:* Tap *My Listings* to manage listings & stats\n` +
         `🔐 *Account Recovery:* Send *RESET PIN* | *LOGOUT* to sign out\n` +
         `❓ *Help:* Send *HELP* or *CANCEL* anytime` +
         activeSessionNotice;
@@ -2207,9 +2518,9 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
             const intendedAction = String(collectedData.intendedAction || "LIST");
             if (intendedAction === "ANALYTICS") {
               const analyticsCmd = parseWhatsAppAnalyticsCommand(
-                String(collectedData.intendedText || "my stats"),
+                String(collectedData.intendedText || "property stats"),
                 collectedData.intendedPayload || undefined
-              ) || { kind: "PORTFOLIO_ALL" as const };
+              ) || { kind: "PROPERTY_HELP" as const };
               await runAnalyticsCommand(analyticsCmd, established.id, established.isAdmin);
             } else if (intendedAction === "MY_LISTINGS") {
               await runMyListingsCommand(
@@ -2356,9 +2667,9 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
           const intendedAction = String(collectedData.intendedAction || "LIST");
           if (intendedAction === "ANALYTICS") {
             const analyticsCmd = parseWhatsAppAnalyticsCommand(
-              String(collectedData.intendedText || "my stats"),
+              String(collectedData.intendedText || "property stats"),
               collectedData.intendedPayload || undefined
-            ) || { kind: "PORTFOLIO_ALL" as const };
+            ) || { kind: "PROPERTY_HELP" as const };
             await runAnalyticsCommand(analyticsCmd, targetLandlordId, false);
           } else if (intendedAction === "MY_LISTINGS") {
             await runMyListingsCommand(
@@ -3525,6 +3836,9 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
           let listingId: any = recentExisting?.id;
 
           if (!recentExisting) {
+            await ensureListingLifecycleColumns(dbAdapter);
+            const initialLifecycle = computeInitialListingLifecycle();
+
             let cols = ["title", "suburb", "price", "landlord_id", "verification_status", "image_url", "landmark", "city", "deposit", "property_type", "tenant_type", "rent_cycle", "contact_method", "contact_phone", "amenities"];
             try {
               const tableInfo = await env.DB.prepare("PRAGMA table_info(listings)").all();
@@ -3534,6 +3848,8 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
               if (existingCols.includes("is_premium")) cols.push("is_premium");
               if (existingCols.includes("listing_tier")) cols.push("listing_tier");
               if (existingCols.includes("expiry_date")) cols.push("expiry_date");
+              if (existingCols.includes("published_at")) cols.push("published_at");
+              if (existingCols.includes("remaining_active_ms")) cols.push("remaining_active_ms");
             } catch (_) {}
 
             const valuesMap: Record<string, any> = {
@@ -3541,7 +3857,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
               suburb: collectedData.suburb,
               price: Number(collectedData.price),
               landlord_id: collectedData.landlord_id || phoneId,
-              verification_status: "Active",
+              verification_status: initialLifecycle.verificationStatus,
               image_url: storedImageField,
               landmark: collectedData.landmark || null,
               city: cityVal,
@@ -3556,7 +3872,9 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
               business_name: businessNameVal,
               is_premium: isPremiumVal,
               listing_tier: tierVal,
-              expiry_date: null
+              expiry_date: initialLifecycle.expiryDate,
+              published_at: initialLifecycle.publishedAt,
+              remaining_active_ms: initialLifecycle.remainingActiveMs
             };
 
             const targetCols = cols.filter(c => valuesMap[c] !== undefined);
@@ -3655,10 +3973,9 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
           actionTaken = "REPORT_NOT_DISPATCHED";
         } else {
           const listing: any = await env.DB.prepare(
-            "SELECT id, title, business_name, suburb, verification_status FROM listings WHERE id = ?"
+            "SELECT id, title, business_name, suburb, verification_status, expiry_date FROM listings WHERE id = ?"
           ).bind(targetId).first();
-          const status = String(listing?.verification_status || "");
-          if (!listing || status === "Hidden" || status === "Removed" || status === "Delisted") {
+          if (!listing || !isPublicListingEligible(listing)) {
             replyText = `❌ Listing *#${targetId}* is no longer active on BunkBy.`;
             actionTaken = "REPORT_LISTING_UNAVAILABLE";
           } else {
@@ -3698,7 +4015,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
             `SELECT id, title, business_name, suburb, price
              FROM listings
              WHERE id IN (${placeholders})
-               AND COALESCE(verification_status, 'Active') NOT IN ('Hidden', 'Removed', 'Delisted')`
+               AND ${publicActiveListingSqlWhere("listings")}`
           ).bind(...recentSlice).all();
 
           const activeRows = (recentRows || []) as any[];
@@ -3757,15 +4074,29 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
       Boolean(parseWhatsAppAnalyticsCommand(text, buttonPayload)) ||
       buttonPayload === "CMD_MY_LISTINGS" ||
       buttonPayload === "CMD_DELETE_LISTINGS" ||
+      buttonPayload?.startsWith("CMD_MANAGE_PROP_") ||
       buttonPayload?.startsWith("DEL_CONFIRM_") ||
       buttonPayload?.startsWith("DEL_PROMPT_") ||
+      buttonPayload?.startsWith("CMD_DEACTIVATE_") ||
+      buttonPayload?.startsWith("CMD_REACTIVATE_") ||
+      buttonPayload?.startsWith("REACTIVATE_CONFIRM_") ||
+      buttonPayload?.startsWith("CMD_RENEW_") ||
+      buttonPayload?.startsWith("RENEW_CONFIRM_") ||
+      buttonPayload?.startsWith("CMD_RENTED_") ||
       lowerText === "my listings" ||
       lowerText === "delete" ||
       lowerText === "delete listing" ||
       lowerText === "remove listing" ||
       lowerText === "manage listings" ||
       lowerText.startsWith("delete ") ||
-      lowerText.startsWith("del ")
+      lowerText.startsWith("del ") ||
+      lowerText.startsWith("deactivate ") ||
+      lowerText.startsWith("pause ") ||
+      lowerText.startsWith("reactivate ") ||
+      lowerText.startsWith("renew ") ||
+      lowerText.startsWith("relist ") ||
+      lowerText.startsWith("rented ") ||
+      lowerText.startsWith("occupied ")
     ) {
       const analyticsCmd = parseWhatsAppAnalyticsCommand(text, buttonPayload);
       const isListCmd =
@@ -4384,7 +4715,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
         `🌍 *What would you like to do today?*\n` +
         `🔍 *Find Accommodation:* Tap *Search Stays* or send a location (e.g. _"cottage in Avondale under $250"_)\n` +
         `🏡 *List a Property:* Tap *Post Property* or send *LIST*\n` +
-        `📋 *Account & Analytics:* Tap *My Listings* or send *MY STATS*\n` +
+        `📋 *My Properties:* Tap *My Listings* to manage listings & stats\n` +
         `🔐 *Account Recovery:* Send *RESET PIN* | *LOGOUT* to sign out\n` +
         `❓ *Help:* Send *HELP* or *CANCEL* anytime`;
       actionTaken = "WELCOME_MENU";

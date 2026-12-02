@@ -1,9 +1,16 @@
 import {
+  deactivateListingLifecycle,
+  ensureListingLifecycleColumns,
+  ownsListingRecord,
+  reactivateListingLifecycle,
+} from "../../../../shared/listingLifecycle";
+import { resolveToggleStatusTarget } from "../../../../shared/listingStatus";
+import {
+  createD1SharedAdapter,
   getAuthenticatedLandlord,
   jsonError,
   jsonOk,
 } from "../../../_lib/security";
-import { resolveToggleStatusTarget } from "../../../../shared/listingStatus";
 
 export async function onRequestPost({
   request,
@@ -16,8 +23,11 @@ export async function onRequestPost({
 }) {
   try {
     const id = params.id;
+    const dbAdapter = createD1SharedAdapter(env.DB);
+    await ensureListingLifecycleColumns(dbAdapter);
+
     const listing: any = await env.DB.prepare(
-      "SELECT id, landlord_id, verification_status, expiry_date FROM listings WHERE id = ?"
+      "SELECT * FROM listings WHERE id = ?"
     )
       .bind(id)
       .first();
@@ -26,24 +36,19 @@ export async function onRequestPost({
       return jsonError("Listing not found", 404);
     }
 
-    let bodyToken: unknown;
+    let parsedBody: any = {};
     try {
-      const parsedBody: any = await request.clone().json();
-      bodyToken = parsedBody?.token;
+      parsedBody = await request.clone().json();
     } catch (_) {}
 
-    const requester = await getAuthenticatedLandlord(request, env, bodyToken);
+    const requester = await getAuthenticatedLandlord(request, env, parsedBody?.token);
     if (!requester) {
       return jsonError(
         "Unauthorized: Valid landlord authentication token is required.",
         401
       );
     }
-    const ownsListing =
-      listing.landlord_id !== null &&
-      listing.landlord_id !== undefined &&
-      Number(requester.id) === Number(listing.landlord_id);
-    if (!ownsListing && !requester.isAdmin) {
+    if (!ownsListingRecord(listing, requester.id) && !requester.isAdmin) {
       return jsonError(
         "Forbidden: You do not have permission to modify this listing.",
         403
@@ -53,6 +58,7 @@ export async function onRequestPost({
     const transition = resolveToggleStatusTarget({
       currentStatus: listing.verification_status,
       expiryDate: listing.expiry_date,
+      remainingActiveMs: listing.remaining_active_ms,
       isAdmin: requester.isAdmin,
     });
     if (!transition.allowed || !transition.nextStatus) {
@@ -60,6 +66,33 @@ export async function onRequestPost({
         transition.error || "Status transition not permitted.",
         transition.statusCode || 403
       );
+    }
+
+    if (transition.nextStatus === "Inactive") {
+      const res = await deactivateListingLifecycle(dbAdapter, {
+        listingId: id,
+        requesterId: requester.id,
+        isAdmin: requester.isAdmin,
+        targetStatus: "Inactive",
+      });
+      if (!res.ok) return jsonError(res.error || "Failed to deactivate listing.", res.statusCode);
+      return jsonOk({ success: true, status: res.status, lifecycle: res.lifecycle });
+    }
+
+    if (transition.nextStatus === "Active" && !requester.isAdmin) {
+      const curLower = String(listing.verification_status || "").toLowerCase().trim();
+      const confirmed =
+        parsedBody?.confirmAvailability !== undefined || parsedBody?.confirm_availability !== undefined
+          ? Boolean(parsedBody?.confirmAvailability ?? parsedBody?.confirm_availability)
+          : curLower === "delisted";
+      const res = await reactivateListingLifecycle(dbAdapter, {
+        listingId: id,
+        requesterId: requester.id,
+        isAdmin: false,
+        confirmAvailability: confirmed,
+      });
+      if (!res.ok) return jsonError(res.error || "Failed to reactivate listing.", res.statusCode);
+      return jsonOk({ success: true, status: res.status, lifecycle: res.lifecycle });
     }
 
     await env.DB.prepare(

@@ -4,8 +4,12 @@ import {
   isPublicListingEligible,
   publicActiveListingSqlWhere,
 } from "../../shared/listingSearch";
+import {
+  computeInitialListingLifecycle,
+  ensureListingLifecycleColumns,
+} from "../../shared/listingLifecycle";
 import { resolveListingCategory } from "../../shared/listingStatus";
-import { getAuthenticatedLandlord, jsonError } from "../_lib/security";
+import { createD1SharedAdapter, getAuthenticatedLandlord, jsonError } from "../_lib/security";
 
 export async function onRequestGet({ env }) {
   try {
@@ -183,12 +187,14 @@ export async function onRequestPost({ request, env }) {
     const resolvedBusinessName = business_name || businessName || null;
 
     // Server-controlled fields: never trust client-supplied landlord_id, verification_status,
-    // is_premium, listing_tier, or expiry_date.
+    // is_premium, listing_tier, or expiry_date. Start the 30-day public listing clock now.
+    await ensureListingLifecycleColumns(createD1SharedAdapter(env.DB));
+    const initialLifecycle = computeInitialListingLifecycle();
     const ownerLandlordId = requester.id;
-    const initialVerificationStatus = "Active";
+    const initialVerificationStatus = initialLifecycle.verificationStatus;
     const resolvedIsPremium = 0;
     const resolvedTier = "free";
-    const resolvedExpiry = null;
+    const resolvedExpiry = initialLifecycle.expiryDate;
 
     // Amenities stringified as checklist
     const amenitiesStr = typeof amenities === "string" ? amenities : JSON.stringify(amenities || []);
@@ -203,6 +209,8 @@ export async function onRequestPost({ request, env }) {
       if (existingCols.includes("is_premium")) cols.push("is_premium");
       if (existingCols.includes("listing_tier")) cols.push("listing_tier");
       if (existingCols.includes("expiry_date")) cols.push("expiry_date");
+      if (existingCols.includes("published_at")) cols.push("published_at");
+      if (existingCols.includes("remaining_active_ms")) cols.push("remaining_active_ms");
     } catch (_) {}
 
     const valuesMap: Record<string, any> = {
@@ -226,6 +234,8 @@ export async function onRequestPost({ request, env }) {
       is_premium: resolvedIsPremium,
       listing_tier: resolvedTier,
       expiry_date: resolvedExpiry,
+      published_at: initialLifecycle.publishedAt,
+      remaining_active_ms: initialLifecycle.remainingActiveMs,
     };
 
     const targetCols = cols.filter((c) => valuesMap[c] !== undefined);
@@ -245,6 +255,10 @@ export async function onRequestPost({ request, env }) {
         status: initialVerificationStatus,
         isPremium: false,
         listingTier: resolvedTier,
+        publishedAt: initialLifecycle.publishedAt,
+        expiryDate: resolvedExpiry,
+        remainingActiveMs: initialLifecycle.remainingActiveMs,
+        daysLeft: 30,
       }),
       { status: 201, headers: { "Content-Type": "application/json" } }
     );
