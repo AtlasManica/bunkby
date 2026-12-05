@@ -1866,7 +1866,7 @@ async function processWhatsAppMessageInternal(
 
       const promptPinMsg =
         `✅ Name saved: *${cleanFullName}*\n\n` +
-        `*Step 2 of 3:* Choose a *4 to 8 digit Security PIN* (numbers only, e.g. 4829) to protect your landlord account:`;
+        `Choose a *4 to 8 digit Security PIN* (numbers only, e.g. 4829) to protect your landlord account:`;
       queuePayload(createButtonMessage(phone, promptPinMsg, [{ id: "BTN_CANCEL", title: "❌ Cancel" }]));
       await dispatchAll();
       return { phone, action: "REG_PROMPT_PIN", step: "AWAITING_REG_PIN", replyText: promptPinMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
@@ -1886,7 +1886,7 @@ async function processWhatsAppMessageInternal(
       db.prepare("UPDATE chatbot_sessions SET current_step = 'AWAITING_REG_PIN_CONFIRM', collected_data = ?, updated_at = CURRENT_TIMESTAMP WHERE phone_number = ?")
         .run(JSON.stringify(data), phone);
 
-      const confirmMsg = `*Step 3 of 3:* Please re-enter the same *4 to 8 digit Security PIN* to confirm:`;
+      const confirmMsg = `Please re-enter the same *4 to 8 digit Security PIN* to confirm:`;
       queuePayload(createButtonMessage(phone, confirmMsg, [{ id: "BTN_CANCEL", title: "❌ Cancel" }]));
       await dispatchAll();
       return { phone, action: "REG_PROMPT_PIN_CONFIRM", step: "AWAITING_REG_PIN_CONFIRM", replyText: confirmMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
@@ -2836,32 +2836,33 @@ async function processWhatsAppMessageInternal(
     const existingLandlord = await findLandlordByPhone(sharedDb, phone);
     if (!existingLandlord) {
       if (intendedAction === "LIST") {
-        const regSeed = JSON.stringify({
-          intendedAction: "LIST",
-          phone_number: phone,
-        });
-        db.prepare(`
-          INSERT INTO chatbot_sessions (phone_number, current_step, collected_data, updated_at)
-          VALUES (?, 'AWAITING_REG_FULLNAME', ?, CURRENT_TIMESTAMP)
-          ON CONFLICT(phone_number) DO UPDATE SET
-            current_step = 'AWAITING_REG_FULLNAME',
-            collected_data = excluded.collected_data,
-            updated_at = CURRENT_TIMESTAMP
-        `).run(phone, regSeed);
+        // Zero-friction WhatsApp listing: auto-create unpinned landlord from verified WhatsApp phone & profile name
+        const targetLandlordId = Number(canonicalPhone || phoneId);
+        const resolvedLandlordName = String(input.name || "").replace(/\s+/g, " ").trim() || "Landlord";
 
-        const regMsg =
-          `🏡 *Create Your BunkBy Landlord Account*\n\n` +
-          `We'll set up your account using your WhatsApp number (+${canonicalPhone || phone.replace(/\D/g, "")}).\n\n` +
-          `*Step 1 of 3:* Please reply with your *Full Name* (e.g. *Tendai Moyo*):`;
-        queuePayload(createButtonMessage(phone, regMsg, [{ id: "BTN_CANCEL", title: "❌ Cancel" }]));
-        await dispatchAll();
-        return { phone, action: "REG_PROMPT_FULLNAME", step: "AWAITING_REG_FULLNAME", replyText: regMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+        db.prepare(
+          "INSERT OR IGNORE INTO landlords (id, full_name, account_pin, auth_token, verification_status) VALUES (?, ?, NULL, NULL, 'pending')"
+        ).run(targetLandlordId, resolvedLandlordName);
+
+        const createdLandlord = await findLandlordByPhone(sharedDb, phone);
+        const createdStatusLower = String(createdLandlord?.verification_status || "").toLowerCase().trim();
+        if (createdStatusLower === "suspended" || createdStatusLower === "banned" || createdStatusLower === "removed") {
+          const suspMsg = `⛔ Your BunkBy landlord account is currently suspended. Please contact BunkBy support.`;
+          queuePayload(createTextMessage(phone, suspMsg));
+          await dispatchAll();
+          return { phone, action: "LANDLORD_SUSPENDED", replyText: suspMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+        }
+
+        return await startListingFlowForLandlord(
+          Number(createdLandlord?.id || targetLandlordId),
+          String(createdLandlord?.full_name || resolvedLandlordName)
+        );
       }
 
       const noAccMsg =
         `🔐 *No Landlord Account Found*\n\n` +
         `Your WhatsApp number (${phone}) does not have a BunkBy landlord account yet.\n\n` +
-        `Tap *Post Property* to register your landlord account in 3 quick steps and start managing listings & analytics!`;
+        `Tap *Post Property* to list your first property right away!`;
       queuePayload(
         createButtonMessage(phone, noAccMsg, [
           { id: "CMD_START_LISTING", title: "🏡 Post Property" },
@@ -2881,42 +2882,35 @@ async function processWhatsAppMessageInternal(
     }
 
     if (!existingLandlord.account_pin || String(existingLandlord.account_pin).trim() === "") {
-      const resetRes = issueLandlordPinResetCodeSync(db, phone);
-      if (!resetRes.ok) {
-        const failMsg =
-          resetRes.reason === "RATE_LIMITED"
-            ? `⏳ *Too many verification attempts.* Please wait ${resetRes.retryMinutes || 15} minutes before verifying ownership.`
-            : `⚠️ Unable to initiate ownership verification right now.`;
-        queuePayload(createTextMessage(phone, failMsg));
-        await dispatchAll();
-        return { phone, action: "UNPINNED_OTP_ISSUE_FAILED", replyText: failMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      if (intendedAction === "LIST") {
+        return await startListingFlowForLandlord(
+          Number(existingLandlord.id),
+          String(existingLandlord.full_name || input.name || "Landlord")
+        );
       }
 
-      const otpState = JSON.stringify({
-        landlordId: Number(existingLandlord.id),
-        landlordName: String(existingLandlord.full_name || input.name || "Landlord"),
+      const pinSetupState = JSON.stringify({
+        unpinnedLandlordId: Number(existingLandlord.id),
+        regName: String(existingLandlord.full_name || input.name || "Landlord"),
         intendedAction,
         intendedText: text,
         intendedPayload: buttonPayload || "",
       });
       db.prepare(`
         INSERT INTO chatbot_sessions (phone_number, current_step, collected_data, updated_at)
-        VALUES (?, 'AWAITING_UNPINNED_OTP', ?, CURRENT_TIMESTAMP)
+        VALUES (?, 'AWAITING_REG_PIN', ?, CURRENT_TIMESTAMP)
         ON CONFLICT(phone_number) DO UPDATE SET
-          current_step = 'AWAITING_UNPINNED_OTP',
+          current_step = 'AWAITING_REG_PIN',
           collected_data = excluded.collected_data,
           updated_at = CURRENT_TIMESTAMP
-      `).run(phone, otpState);
+      `).run(phone, pinSetupState);
 
-      const otpMsg =
-        `🔐 *Account Security Verification Required*\n\n` +
-        `Your BunkBy landlord account (*${existingLandlord.full_name || "Landlord"}*) does not have a Security PIN set yet.\n\n` +
-        `To verify ownership and set your PIN, reply with this 6-digit verification code:\n\n` +
-        `*${resetRes.code}*\n\n` +
-        `_(Valid for ${resetRes.expiresMinutes} minutes, single use only)_`;
-      queuePayload(createButtonMessage(phone, otpMsg, [{ id: "BTN_CANCEL", title: "❌ Cancel" }]));
+      const pinSetupMsg =
+        `🔐 *Set a Security PIN to Manage Listings*\n\n` +
+        `To protect your listings and account, choose a *4 to 8 digit Security PIN* (numbers only, e.g. 4829):`;
+      queuePayload(createButtonMessage(phone, pinSetupMsg, [{ id: "BTN_CANCEL", title: "❌ Cancel" }]));
       await dispatchAll();
-      return { phone, action: "UNPINNED_OTP_SENT", step: "AWAITING_UNPINNED_OTP", replyText: otpMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
+      return { phone, action: "UNPINNED_PROMPT_PIN", step: "AWAITING_REG_PIN", replyText: pinSetupMsg, outboundPayloads, diagnosticSessionStep, diagnosticIsReportInput };
     }
 
     const authState = JSON.stringify({
