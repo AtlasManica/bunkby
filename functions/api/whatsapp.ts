@@ -2589,7 +2589,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
 
           replyText =
             `✅ Name saved: *${cleanFullName}*\n\n` +
-            `*Step 2 of 3:* Choose a *4 to 8 digit Security PIN* (numbers only, e.g. 4829) to protect your landlord account:`;
+            `Choose a *4 to 8 digit Security PIN* (numbers only, e.g. 4829) to protect your landlord account:`;
           buttonsToSend = [{ id: "BTN_CANCEL", title: "❌ Cancel" }];
           actionTaken = "REG_PROMPT_PIN";
         }
@@ -2611,7 +2611,7 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
             WHERE phone_number = ?
           `).bind(JSON.stringify(collectedData), phone).run();
 
-          replyText = `*Step 3 of 3:* Please re-enter the same *4 to 8 digit Security PIN* to confirm:`;
+          replyText = `Please re-enter the same *4 to 8 digit Security PIN* to confirm:`;
           buttonsToSend = [{ id: "BTN_CANCEL", title: "❌ Cancel" }];
           actionTaken = "REG_PROMPT_PIN_CONFIRM";
         }
@@ -4146,31 +4146,31 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
 
         if (!existingLandlord) {
           if (intendedAction === "LIST") {
-            // Streamlined WhatsApp landlord registration (no silent stub insert!)
-            const regSeed = JSON.stringify({
-              intendedAction: "LIST",
-              phone_number: phone,
-            });
-            await env.DB.prepare(`
-              INSERT INTO chatbot_sessions (phone_number, current_step, collected_data, updated_at)
-              VALUES (?, 'AWAITING_REG_FULLNAME', ?, CURRENT_TIMESTAMP)
-              ON CONFLICT(phone_number) DO UPDATE SET
-                current_step = 'AWAITING_REG_FULLNAME',
-                collected_data = ?,
-                updated_at = CURRENT_TIMESTAMP
-            `).bind(phone, regSeed, regSeed).run();
+            // Zero-friction WhatsApp listing: auto-create unpinned landlord from verified WhatsApp phone & profile name
+            const canonical = normalizeCanonicalWhatsAppPhone(phone);
+            const targetLandlordId = Number(canonical || phoneId);
+            const resolvedLandlordName = String(name || "").replace(/\s+/g, " ").trim() || "Landlord";
 
-            replyText =
-              `🏡 *Create Your BunkBy Landlord Account*\n\n` +
-              `We'll set up your account using your WhatsApp number (+${normalizeCanonicalWhatsAppPhone(phone)}).\n\n` +
-              `*Step 1 of 3:* Please reply with your *Full Name* (e.g. *Tendai Moyo*):`;
-            buttonsToSend = [{ id: "BTN_CANCEL", title: "❌ Cancel" }];
-            actionTaken = "REG_PROMPT_FULLNAME";
+            await env.DB.prepare(
+              "INSERT OR IGNORE INTO landlords (id, full_name, account_pin, auth_token, verification_status) VALUES (?, ?, NULL, NULL, 'pending')"
+            ).bind(targetLandlordId, resolvedLandlordName).run();
+
+            const createdLandlord = await findLandlordByPhone(env.DB, phone);
+            const createdStatusLower = String(createdLandlord?.verification_status || "").toLowerCase().trim();
+            if (createdStatusLower === "suspended" || createdStatusLower === "banned" || createdStatusLower === "removed") {
+              replyText = `⛔ Your BunkBy landlord account is currently suspended. Please contact BunkBy support.`;
+              actionTaken = "LANDLORD_SUSPENDED";
+            } else {
+              await startListingFlowForLandlord(
+                Number(createdLandlord?.id || targetLandlordId),
+                String(createdLandlord?.full_name || resolvedLandlordName)
+              );
+            }
           } else {
             replyText =
               `🔐 *No Landlord Account Found*\n\n` +
               `Your WhatsApp number (${phone}) does not have a BunkBy landlord account yet.\n\n` +
-              `Tap *Post Property* to register your landlord account in 3 quick steps and start managing listings & analytics!`;
+              `Tap *Post Property* to list your first property right away!`;
             buttonsToSend = [
               { id: "CMD_LIST", title: "🏡 Post Property" },
               { id: "CMD_SEARCH", title: "🔍 Search Stays" }
@@ -4183,39 +4183,35 @@ export async function onRequestPost({ request, env }: { request: Request; env: E
             replyText = `⛔ Your BunkBy landlord account is currently suspended. Please contact BunkBy support.`;
             actionTaken = "LANDLORD_SUSPENDED";
           } else if (!existingLandlord.account_pin || String(existingLandlord.account_pin).trim() === "") {
-            // Security requirement: Block phone-only claims on unpinned legacy accounts; verify via OTP first
-            const resetRes = await issueLandlordPinResetCode(env.DB, phone);
-            if (!resetRes.ok) {
-              replyText =
-                resetRes.reason === "RATE_LIMITED"
-                  ? `⏳ *Too many verification attempts.* Please wait ${resetRes.retryMinutes || 15} minutes before verifying ownership.`
-                  : `⚠️ Unable to initiate ownership verification right now.`;
-              actionTaken = "UNPINNED_OTP_ISSUE_FAILED";
+            if (intendedAction === "LIST") {
+              // Posting via verified WhatsApp number requires no PIN setup upfront
+              await startListingFlowForLandlord(
+                Number(existingLandlord.id),
+                String(existingLandlord.full_name || name || "Landlord")
+              );
             } else {
-              const otpState = JSON.stringify({
-                landlordId: Number(existingLandlord.id),
-                landlordName: String(existingLandlord.full_name || name || "Landlord"),
+              // Require Security PIN setup when managing listings or viewing stats for the first time
+              const pinSetupState = JSON.stringify({
+                unpinnedLandlordId: Number(existingLandlord.id),
+                regName: String(existingLandlord.full_name || name || "Landlord"),
                 intendedAction,
                 intendedText: text,
                 intendedPayload: buttonPayload || "",
               });
               await env.DB.prepare(`
                 INSERT INTO chatbot_sessions (phone_number, current_step, collected_data, updated_at)
-                VALUES (?, 'AWAITING_UNPINNED_OTP', ?, CURRENT_TIMESTAMP)
+                VALUES (?, 'AWAITING_REG_PIN', ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(phone_number) DO UPDATE SET
-                  current_step = 'AWAITING_UNPINNED_OTP',
+                  current_step = 'AWAITING_REG_PIN',
                   collected_data = ?,
                   updated_at = CURRENT_TIMESTAMP
-              `).bind(phone, otpState, otpState).run();
+              `).bind(phone, pinSetupState, pinSetupState).run();
 
               replyText =
-                `🔐 *Account Security Verification Required*\n\n` +
-                `Your BunkBy landlord account (*${existingLandlord.full_name || "Landlord"}*) does not have a Security PIN set yet.\n\n` +
-                `To verify ownership and set your PIN, reply with this 6-digit verification code:\n\n` +
-                `*${resetRes.code}*\n\n` +
-                `_(Valid for ${resetRes.expiresMinutes} minutes, single use only)_`;
+                `🔐 *Set a Security PIN to Manage Listings*\n\n` +
+                `To protect your listings and account, choose a *4 to 8 digit Security PIN* (numbers only, e.g. 4829):`;
               buttonsToSend = [{ id: "BTN_CANCEL", title: "❌ Cancel" }];
-              actionTaken = "UNPINNED_OTP_SENT";
+              actionTaken = "UNPINNED_PROMPT_PIN";
             }
           } else {
             // Existing landlord with PIN -> prompt PIN once to establish 30d persistent WhatsApp session
